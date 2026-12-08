@@ -1,0 +1,30 @@
+name: Nachtscan
+
+# Prüft jede Nacht den Default-Branch und den Deploy-Branch gegen OSV (nur Schadpakete) und
+# kennzeichnet ein betroffenes Repository mit einem Issue und dem Label "schadpaket".
+# Ohne Treffer schließt der Lauf ein offenes Issue wieder. Hier nur dieses Repository mit dem
+# Token des Workflows. Für alle Repositories einer Organisation: Token einer GitHub App oder eines
+# Service Accounts mit Lesezugriff auf Inhalte und Schreibzugriff auf Issues als ORG_SCAN_TOKEN,
+# dann --repo weglassen.
+
+on:
+  schedule:
+    - cron: "0 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Deploy-Branches prüfen und betroffene Repositories kennzeichnen
+        env:
+          GITHUB_TOKEN: ${{ secrets.ORG_SCAN_TOKEN || github.token }}
+          ALERT_WEBHOOK: ${{ secrets.ALERT_WEBHOOK }}
+          OWNER: ${{ github.repository_owner }}
+          REPO: ${{ github.repository }}
+        run: python3 lockfile_scan.py --github-org "$OWNER" --repo "$REPO" --branch treffer --osv --only-malware --mark-issues
