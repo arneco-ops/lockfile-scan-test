@@ -5,7 +5,7 @@
 //
 // Aufruf:  node lockfile-check.mjs [ordner] [--bad name@version ...] [--all-osv] [--no-osv]
 // Liste auch über die Umgebungsvariable BAD_PACKAGES, durch Leerzeichen getrennt.
-// Exit: 0 keine Treffer, 1 Treffer, 2 keine Lockfiles gefunden, 3 OSV nicht erreichbar.
+// Exit: 0 keine Treffer, 1 Treffer, 2 keine Lockfiles gefunden, 3 OSV nicht erreichbar und kein Treffer aus der Liste.
 
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
@@ -82,12 +82,13 @@ const all = new Set([...inventory.values()].flatMap((s) => [...s]));
 console.log(`${locks.length} Lockfiles, ${all.size} verschiedene Paketversionen`);
 
 let osvHits = new Map();
+let osvFailed = false;
 if (useOsv) {
   try {
     osvHits = await osv(all);
   } catch (e) {
-    console.log(`OSV nicht erreichbar: ${e.message}`);
-    process.exit(3);
+    osvFailed = true;
+    console.log(`OSV nicht erreichbar: ${e.message}, geprüft wird nur gegen die Liste`);
   }
 }
 
@@ -101,4 +102,4 @@ for (const [lock, pkgs] of inventory) {
   }
 }
 console.log(lines.length ? lines.join("\n") : "keine Treffer");
-process.exit(lines.length ? 1 : 0);
+process.exit(lines.length ? 1 : osvFailed ? 3 : 0);
