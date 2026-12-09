@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Prüft package-lock.json-Dateien auf kompromittierte oder verwundbare Paketversionen.
+"""Prüft npm-Lockfiles (package-lock.json, npm-shrinkwrap.json) auf kompromittierte oder verwundbare Paketversionen.
 
 Quellen der Lockfiles:
-  - ein lokaler Ordner (alle package-lock.json darunter), oder
+  - ein lokaler Ordner (alle package-lock.json und npm-shrinkwrap.json darunter), oder
   - alle Repositories einer GitHub-Organisation (oder eines Kontos) über die REST-API, ohne Klonen
     (github.com oder GitHub Enterprise Server über --api-url). Geprüft wird der Default-Branch,
     mit --branch zusätzlich weitere Branches, etwa die, aus denen deployt wird.
@@ -13,7 +13,7 @@ Markierung in der ersten Zeile, die jeden gemeldeten Treffer je Quelle enthält.
 Issue, wenn ein Lauf das Repository ohne Lücke gelesen und den Branch geprüft hat und dann entweder
 die Version weder in diesem Lockfile noch, etwa nach einem Umzug, in einem anderen Lockfile des Branches
 ohne eigene Trefferzeile steht, oder dieselbe Quelle aktiv war (Version noch in der
-Liste oder OSV mit gleichem Filter) und nichts mehr fand. Eine Version, die nur per --bad mitgegeben
+Eingabe per --bad oder OSV mit gleichem Filter) und nichts mehr fand. Eine Version, die nur per --bad mitgegeben
 wurde, bleibt so lange stehen, bis sie aus den Lockfiles des Branches verschwunden ist. Sind alle Treffer weg,
 schließt der Scan das Issue. Wer die Markierung von Hand an den Anfang eines
 anderen Issues kopiert, macht es zu einem Scanner-Issue. Das Token braucht Schreibrecht auf Issues.
@@ -23,8 +23,13 @@ Teams-Workflows-Webhook. Die alten Teams-Connectors hat Microsoft im Mai 2026 ab
 die Webhook-URL muss also aus einem Workflow im Kanal stammen. Mit --webhook-format text geht
 {"text": ...} raus, etwa für Slack, Google Chat oder die Teams-Vorlage "Send webhook alerts to a channel".
 
-Trefferzeilen im Organisationsscan nennen den Ort als repo@branch:pfad. Geprüft werden nur package-lock.json;
-wer auf yarn oder pnpm wechselt, fällt aus der Prüfung, ein offenes Issue schließt dann mit dem Wegfall des Lockfiles.
+Trefferzeilen im Organisationsscan nennen den Ort als repo@branch:pfad. Geprüft werden package-lock.json und
+npm-shrinkwrap.json, Lockfiles unter einem Ordner node_modules nicht. Wer auf yarn oder pnpm wechselt, fällt aus der
+Prüfung, ein offenes Issue schließt dann mit dem Wegfall des Lockfiles. Ein solcher Wechsel ist von Hand zu klären.
+
+Quelle in Trefferzeilen und Issues: "Meldung" für Versionen, die per --bad, --bad-file oder --bad-url mitgegeben
+wurden (etwa aus einer Sicherheitsmeldung), sonst die OSV-Kennung. Ältere Issues mit der Quelle "Liste" liest der
+Scan als "Meldung".
 
 Prüfungen:
   - gegen eine Liste bekannter Versionen (--bad name@version, --bad-file oder --bad-url mit der
@@ -53,6 +58,15 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+
+
+LOCK_NAMES = ("package-lock.json", "npm-shrinkwrap.json")
+
+
+def is_lock_path(path):
+    """npm-Lockfile, nicht unter einem Ordner node_modules (exaktes Pfadsegment)."""
+    parts = path.split("/")
+    return parts[-1] in LOCK_NAMES and "node_modules" not in parts[:-1]
 
 
 def packages_from_lock(data):
@@ -200,8 +214,7 @@ def locks_from_github(org, api, token, limit, extra_branches=(), only=()):
                 repo_ok = False
             for item in tree.get("tree", []):
                 path = item["path"]
-                if item.get("type") == "blob" and (path == "package-lock.json" or path.endswith("/package-lock.json")) \
-                        and "node_modules/" not in path:
+                if item.get("type") == "blob" and is_lock_path(path):
                     url = f"{api}/repos/{name}/git/blobs/{item['sha']}"  # dieselbe Version wie die Dateiliste
                     try:
                         inventory[(name, branch, path)] = packages_from_lock(
@@ -238,16 +251,16 @@ def read_rows(issue):
         return None
     for r in rows:
         if not (isinstance(r, list) and len(r) == 4 and all(isinstance(x, str) and x for x in r)
-                and "@" in r[2][1:] and (r[3] == "Liste" or re.fullmatch(r"OSV [A-Za-z0-9._-]+", r[3]))):
+                and "@" in r[2][1:] and (r[3] in ("Meldung", "Liste") or re.fullmatch(r"OSV [A-Za-z0-9._-]+", r[3]))):
             return None
-    return [tuple(r) for r in rows]
+    return [tuple(r[:3]) + ("Meldung" if r[3] == "Liste" else r[3],) for r in rows]
 
 
 def detects(row, ctx):
     """Würde dieser Lauf genau diese Quelle des Treffers wieder finden, wenn er noch da wäre?"""
     _, _, pkg, source = row
     name, _, version = pkg.rpartition("@")
-    if source == "Liste":
+    if source == "Meldung":
         return (name, version) in ctx["bad"]
     advisory = source[4:]
     return (ctx["osv"] and not (ctx["scopes"] and name.startswith(ctx["scopes"]))
@@ -262,12 +275,13 @@ def at_path(repo, row, ctx):
 
 
 def moved_to(repo, row, ctx, tracked=frozenset()):
-    """Andere Lockfiles desselben Branches mit dieser Version, für die es keine bleibende Trefferzeile gibt,
-    etwa nach einem Umzug des Lockfiles."""
-    branch, path, pkg, _ = row
+    """Andere Lockfiles desselben Branches mit dieser Version, für die es keine bleibende Trefferzeile mit derselben
+    Quelle gibt, etwa nach einem Umzug des Lockfiles. Eine Zeile einer anderen Quelle am neuen Ort genügt nicht,
+    sonst ginge die Eingabe aus einer Meldung verloren, sobald OSV die Version später zurückzieht."""
+    branch, path, pkg, source = row
     name, _, version = pkg.rpartition("@")
     return [p for p, pkgs in ctx["by_branch"].get((repo, branch), ())
-            if p != path and (name, version) in pkgs and (branch, p, pkg) not in tracked]
+            if p != path and (name, version) in pkgs and (branch, p, pkg, source) not in tracked]
 
 
 def why_open(row, covered, ctx, repo=None):
@@ -278,8 +292,8 @@ def why_open(row, covered, ctx, repo=None):
         others = moved_to(repo, row, ctx)
         if others:
             return f"{pkg} steht jetzt in {', '.join(sorted(others))}"
-    if source == "Liste":
-        return f"{pkg} noch im Lockfile, in diesem Lauf nicht per --bad oder Liste geprüft"
+    if source == "Meldung":
+        return f"{pkg} noch im Lockfile, in diesem Lauf nicht per --bad mitgegeben"
     if not ctx["osv"]:
         return f"{pkg} noch im Lockfile, OSV in diesem Lauf nicht aktiv oder nicht erreichbar"
     return f"{pkg} noch im Lockfile, {source} nicht mit demselben Filter geprüft"
@@ -345,7 +359,7 @@ def mark_repos(api, token, hits, complete, label, covered, meta, ctx):
                 cand = {r for r in old if r not in seen}
                 # bleibt sicher: Branch nicht geprüft, oder Version noch am Pfad und Quelle nicht aktiv
                 sure = {r for r in cand if not (r[0] in cov and (detects(r, ctx) or not at_path(repo, r, ctx)))}
-                tracked = frozenset(r[:3] for r in current) | frozenset(r[:3] for r in sure)
+                tracked = frozenset(current) | frozenset(sure)
                 # am Pfad verschwunden, Quelle nicht aktiv, aber in einem anderen Lockfile ohne Trefferzeile: bleibt
                 moved = {r for r in cand - sure if r[0] in cov and not detects(r, ctx)
                          and not at_path(repo, r, ctx) and moved_to(repo, r, ctx, tracked)}
@@ -356,7 +370,7 @@ def mark_repos(api, token, hits, complete, label, covered, meta, ctx):
             if not rows:
                 if issue:
                     http_send(f"{api}/repos/{repo}/issues/{issue['number']}/comments", token, "POST",
-                              {"body": "Der Lockfile-Scan findet keine Treffer mehr in den package-lock.json dieses "
+                              {"body": "Der Lockfile-Scan findet keine Treffer mehr in den Lockfiles dieses "
                                        "Repositories. Issue wird geschlossen."})
                     http_send(f"{api}/repos/{repo}/issues/{issue['number']}", token, "PATCH", {"state": "closed"})
                     print(f"ENTWARNUNG  {repo}  Issue #{issue['number']} geschlossen")
@@ -387,8 +401,8 @@ def locks_from_dir(root):
         print(f"Ordner nicht gefunden: {root}", file=sys.stderr)
         sys.exit(2)
     inventory, gaps = {}, []
-    for lock in pathlib.Path(root).rglob("package-lock.json"):
-        if "node_modules" not in lock.parts:
+    for lock in sorted(l for n in LOCK_NAMES for l in pathlib.Path(root).rglob(n)):
+        if "node_modules" not in lock.parts[:-1]:
             try:
                 inventory[str(lock)] = packages_from_lock(json.loads(lock.read_text()))
             except (OSError, ValueError) as exc:  # kein gültiges JSON oder kein Lockfile
@@ -557,19 +571,19 @@ def main():
     lines, hits = [], {}
     for lock, pairs in sorted(inventory.items()):
         for n, v in sorted(pairs):
-            reasons = (["Liste"] if (n, v) in bad else []) + \
+            reasons = (["Meldung"] if (n, v) in bad else []) + \
                       (["OSV " + ", ".join(osv_hits[(n, v)])] if (n, v) in osv_hits else [])
             if reasons:
                 if isinstance(lock, tuple):
                     repo, branch, path = lock
                     where = f"{repo}@{branch}:{path}"
-                    sources = (["Liste"] if (n, v) in bad else []) + [f"OSV {i}" for i in osv_hits.get((n, v), [])]
+                    sources = (["Meldung"] if (n, v) in bad else []) + [f"OSV {i}" for i in osv_hits.get((n, v), [])]
                     hits.setdefault(repo, []).extend((branch, path, f"{n}@{v}", src) for src in sources)
                 else:
                     where = lock
                 lines.append(f"TREFFER  {where}  {n}@{v}  ({'; '.join(reasons)})")
     if not inventory:
-        print("keine package-lock.json gefunden, nichts geprüft")
+        print("keine package-lock.json oder npm-shrinkwrap.json gefunden, nichts geprüft")
     else:
         print("\n".join(lines) if lines else "keine Treffer")
 
@@ -583,7 +597,7 @@ def main():
         gaps += mark_repos(api, token, hits, complete, args.label, covered, meta, ctx)
 
     if lines and args.webhook:
-        text = f"{len(lines)} Treffer in package-lock.json\n" + "\n".join(lines[:50])
+        text = f"{len(lines)} Treffer in npm-Lockfiles\n" + "\n".join(lines[:50])
         req = urllib.request.Request(args.webhook, data=json.dumps(webhook_payload(text, args.webhook_format)).encode(),
                                      headers={"Content-Type": "application/json"})
         try:
