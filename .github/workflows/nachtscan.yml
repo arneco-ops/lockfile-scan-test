@@ -23,9 +23,11 @@
 #   - Runner mit Zugriff auf die GitHub-API und api.osv.dev
 #
 # Exit 1 bei Treffern, 2 wenn nichts geprüft wurde, 3 bei Lücken. Der Lauf wird dann rot.
-# Ein Issue schließt der Scan, sobald die gemeldeten Versionen aus den Lockfiles verschwunden sind
-# oder ein Lauf mit denselben Branches und Quellen sie nicht mehr findet. Ein Treffer, der nur per
-# Knopf kam, bleibt bis zur Bereinigung offen, auch wenn OSV die Version nie aufnimmt.
+# Ein Issue schließt der Scan, sobald ein vollständiger Lauf auf denselben Branches die gemeldeten
+# Versionen nicht mehr in den Lockfiles findet oder mit denselben Quellen nicht mehr meldet. Ein
+# Treffer, der nur per Knopf kam, bleibt bis zur Bereinigung offen, auch wenn OSV die Version nie
+# aufnimmt. Der Knopf sucht einmal: Endet der Lauf mit Lücken (Exit 3), ihn wiederholen, sonst
+# bleiben übersprungene Repos ohne Kennzeichnung.
 
 name: Nachtscan Schadpakete
 

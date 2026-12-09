@@ -14,7 +14,7 @@ Issue, wenn ein Lauf das Repository ohne Lücke gelesen und den Branch geprüft 
 die Version weder in diesem Lockfile noch, etwa nach einem Umzug, in einem anderen Lockfile des Branches
 ohne eigene Trefferzeile steht, oder dieselbe Quelle aktiv war (Version noch in der
 Liste oder OSV mit gleichem Filter) und nichts mehr fand. Eine Version, die nur per --bad mitgegeben
-wurde, bleibt so lange stehen, bis sie aus dem Lockfile verschwunden ist. Sind alle Treffer weg,
+wurde, bleibt so lange stehen, bis sie aus den Lockfiles des Branches verschwunden ist. Sind alle Treffer weg,
 schließt der Scan das Issue. Wer die Markierung von Hand an den Anfang eines
 anderen Issues kopiert, macht es zu einem Scanner-Issue. Das Token braucht Schreibrecht auf Issues.
 
@@ -254,25 +254,34 @@ def detects(row, ctx):
             and (not ctx["only_malware"] or advisory.startswith("MAL-")))
 
 
-def still_in_lock(repo, row, ctx, tracked=frozenset()):
-    """Steht die Version noch in diesem Lockfile oder, etwa nach einem Umzug, in einem anderen Lockfile desselben
-    Branches, für das es keine eigene Trefferzeile gibt? Nur aussagekräftig, wenn der Branch geprüft wurde."""
+def at_path(repo, row, ctx):
+    """Steht die Version noch in genau diesem Lockfile? Nur aussagekräftig, wenn der Branch geprüft wurde."""
     branch, path, pkg, _ = row
     name, _, version = pkg.rpartition("@")
-    if (name, version) in ctx["inventory"].get((repo, branch, path), set()):
-        return True
-    return any((name, version) in pkgs and (b, p, pkg) not in tracked
-               for (r, b, p), pkgs in ctx["inventory"].items() if r == repo and b == branch and p != path)
+    return (name, version) in ctx["inventory"].get((repo, branch, path), set())
 
 
-def why_open(row, covered, ctx):
+def moved_to(repo, row, ctx, tracked=frozenset()):
+    """Andere Lockfiles desselben Branches mit dieser Version, für die es keine bleibende Trefferzeile gibt,
+    etwa nach einem Umzug des Lockfiles."""
+    branch, path, pkg, _ = row
+    name, _, version = pkg.rpartition("@")
+    return [p for p, pkgs in ctx["by_branch"].get((repo, branch), ())
+            if p != path and (name, version) in pkgs and (branch, p, pkg) not in tracked]
+
+
+def why_open(row, covered, ctx, repo=None):
     branch, _, pkg, source = row
     if branch not in covered:
         return f"Branch {branch} nicht geprüft"
+    if repo and not at_path(repo, row, ctx):
+        others = moved_to(repo, row, ctx)
+        if others:
+            return f"{pkg} steht jetzt in {', '.join(sorted(others))}"
     if source == "Liste":
         return f"{pkg} noch im Lockfile, in diesem Lauf nicht per --bad oder Liste geprüft"
     if not ctx["osv"]:
-        return f"{pkg} noch im Lockfile, OSV in diesem Lauf nicht verfügbar"
+        return f"{pkg} noch im Lockfile, OSV in diesem Lauf nicht aktiv oder nicht erreichbar"
     return f"{pkg} noch im Lockfile, {source} nicht mit demselben Filter geprüft"
 
 
@@ -291,7 +300,7 @@ def issue_body(rows, kept):
     if kept:
         lines += ["", "Quellen mit „früherer Lauf“ hat der letzte Scan nicht erneut geprüft, etwa weil der Branch "
                   "nicht dabei war oder die Version nur von Hand mitgegeben wurde. Sie bleiben stehen, bis die "
-                  "Version aus dem Lockfile verschwunden ist oder ein Lauf sie wieder prüft."]
+                  "Version aus den Lockfiles des Branches verschwunden ist oder ein Lauf sie wieder prüft."]
     return "\n".join(lines)
 
 
@@ -333,16 +342,22 @@ def mark_repos(api, token, hits, complete, label, covered, meta, ctx):
             seen = set(current)
             cov = covered.get(repo, set())
             if repo in complete:
-                tracked = frozenset(r[:3] for r in old) | frozenset(r[:3] for r in current)
-                kept = sorted({r for r in old if r not in seen and not (
-                    r[0] in cov and (not still_in_lock(repo, r, ctx, tracked) or detects(r, ctx)))})
+                cand = {r for r in old if r not in seen}
+                # bleibt sicher: Branch nicht geprüft, oder Version noch am Pfad und Quelle nicht aktiv
+                sure = {r for r in cand if not (r[0] in cov and (detects(r, ctx) or not at_path(repo, r, ctx)))}
+                tracked = frozenset(r[:3] for r in current) | frozenset(r[:3] for r in sure)
+                # am Pfad verschwunden, Quelle nicht aktiv, aber in einem anderen Lockfile ohne Trefferzeile: bleibt
+                moved = {r for r in cand - sure if r[0] in cov and not detects(r, ctx)
+                         and not at_path(repo, r, ctx) and moved_to(repo, r, ctx, tracked)}
+                kept = sorted(sure | moved)
             else:  # Repo nicht vollständig gelesen: alte Treffer bleiben stehen
                 kept = sorted({r for r in old if r not in seen})
             rows = sorted(set(current) | set(kept))
             if not rows:
                 if issue:
                     http_send(f"{api}/repos/{repo}/issues/{issue['number']}/comments", token, "POST",
-                              {"body": "Der Lockfile-Scan findet keine Treffer mehr. Issue wird geschlossen."})
+                              {"body": "Der Lockfile-Scan findet keine Treffer mehr in den package-lock.json dieses "
+                                       "Repositories. Issue wird geschlossen."})
                     http_send(f"{api}/repos/{repo}/issues/{issue['number']}", token, "PATCH", {"state": "closed"})
                     print(f"ENTWARNUNG  {repo}  Issue #{issue['number']} geschlossen")
                 continue
@@ -359,7 +374,7 @@ def mark_repos(api, token, hits, complete, label, covered, meta, ctx):
             if current:
                 print(f"MARKIERT  {repo}  Issue #{issue['number']} {'aktualisiert' if changed else 'unverändert'}")
             else:
-                reasons = sorted({why_open(r, cov, ctx) for r in kept})
+                reasons = sorted({why_open(r, cov, ctx, repo) for r in kept})
                 print(f"OFFEN  {repo}  Issue #{issue['number']} bleibt offen ({'; '.join(reasons)})")
         except Exception as exc:  # keine Rechte, Issues abgeschaltet
             print(f"nicht markiert {repo}: {exc}", file=sys.stderr)
@@ -559,8 +574,12 @@ def main():
         print("\n".join(lines) if lines else "keine Treffer")
 
     if args.mark_issues:
+        by_branch = {}
+        for key, pkgs in inventory.items():
+            if isinstance(key, tuple):
+                by_branch.setdefault(key[:2], []).append((key[2], pkgs))
         ctx = {"bad": bad, "osv": args.osv and osv_ok, "only_malware": args.only_malware, "scopes": scopes,
-               "inventory": inventory}
+               "inventory": inventory, "by_branch": by_branch}
         gaps += mark_repos(api, token, hits, complete, args.label, covered, meta, ctx)
 
     if lines and args.webhook:
