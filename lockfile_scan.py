@@ -25,7 +25,10 @@ die Webhook-URL muss also aus einem Workflow im Kanal stammen. Mit --webhook-for
 
 Trefferzeilen im Organisationsscan nennen den Ort als repo@branch:pfad. Geprüft werden package-lock.json und
 npm-shrinkwrap.json, Lockfiles unter einem Ordner node_modules nicht. Wer auf yarn oder pnpm wechselt, fällt aus der
-Prüfung, ein offenes Issue schließt dann mit dem Wegfall des Lockfiles. Ein solcher Wechsel ist von Hand zu klären.
+Prüfung. Liegt nach dem Wegfall des npm-Lockfiles yarn.lock, pnpm-lock.yaml oder bun.lock im Branch, bleibt ein
+offenes Issue stehen und ist von Hand zu klären.
+
+Am Ende steht immer eine Zeile ERGEBNIS mit der Zahl der Treffer und Lücken, davor alle Lücken als LÜCKE.
 
 Quelle in Trefferzeilen und Issues: "Meldung" für Versionen, die per --bad, --bad-file oder --bad-url mitgegeben
 wurden (etwa aus einer Sicherheitsmeldung), sonst die OSV-Kennung. Ältere Issues mit der Quelle "Liste" liest der
@@ -61,6 +64,7 @@ import urllib.request
 
 
 LOCK_NAMES = ("package-lock.json", "npm-shrinkwrap.json")
+FOREIGN_LOCKS = ("yarn.lock", "pnpm-lock.yaml", "bun.lock", "bun.lockb")
 
 
 def is_lock_path(path):
@@ -166,7 +170,7 @@ def list_repos(org, api, token, limit, only):
 def locks_from_github(org, api, token, limit, extra_branches=(), only=()):
     """Liefert {(repo, branch, pfad): pakete}, Anzahl Repos, Lücken, die Repos ohne Lücke
     und je Repo die abgedeckten Branches (gelesen oder nachweislich nicht vorhanden)."""
-    inventory, gaps, complete, covered = {}, [], set(), {}
+    inventory, gaps, complete, covered, foreign = {}, [], set(), {}, set()
     repos, notes = list_repos(org, api, token, limit, only)
     gaps += notes
     targets = repos if only else repos[:limit]
@@ -214,6 +218,9 @@ def locks_from_github(org, api, token, limit, extra_branches=(), only=()):
                 repo_ok = False
             for item in tree.get("tree", []):
                 path = item["path"]
+                parts = path.split("/")
+                if item.get("type") == "blob" and parts[-1] in FOREIGN_LOCKS and "node_modules" not in parts[:-1]:
+                    foreign.add((name, branch))
                 if item.get("type") == "blob" and is_lock_path(path):
                     url = f"{api}/repos/{name}/git/blobs/{item['sha']}"  # dieselbe Version wie die Dateiliste
                     try:
@@ -230,7 +237,7 @@ def locks_from_github(org, api, token, limit, extra_branches=(), only=()):
             complete.add(name)
     if len(repos) >= limit and not only:
         gaps.append(f"Limit von {limit} Repositories erreicht")
-    return inventory, len(targets), gaps, complete, covered, meta
+    return inventory, len(targets), gaps, complete, covered, meta, foreign
 
 
 ISSUE_TITLE = "Schadpaket in package-lock.json"
@@ -284,10 +291,18 @@ def moved_to(repo, row, ctx, tracked=frozenset()):
             if p != path and (name, version) in pkgs and (branch, p, pkg, source) not in tracked]
 
 
+def gone(repo, row, ctx):
+    """Ist das Lockfile dieser Trefferzeile im Branch ganz verschwunden?"""
+    branch, path, _, _ = row
+    return path not in [p for p, _ in ctx["by_branch"].get((repo, branch), ())]
+
+
 def why_open(row, covered, ctx, repo=None):
     branch, _, pkg, source = row
     if branch not in covered:
         return f"Branch {branch} nicht geprüft"
+    if repo and gone(repo, row, ctx) and (repo, branch) in ctx.get("foreign", ()) and not moved_to(repo, row, ctx):
+        return f"Lockfile weg, im Branch {branch} liegt ein anderer Paketmanager, von Hand prüfen"
     if repo and not at_path(repo, row, ctx):
         others = moved_to(repo, row, ctx)
         if others:
@@ -363,15 +378,19 @@ def mark_repos(api, token, hits, complete, label, covered, meta, ctx):
                 # am Pfad verschwunden, Quelle nicht aktiv, aber in einem anderen Lockfile ohne Trefferzeile: bleibt
                 moved = {r for r in cand - sure if r[0] in cov and not detects(r, ctx)
                          and not at_path(repo, r, ctx) and moved_to(repo, r, ctx, tracked)}
-                kept = sorted(sure | moved)
+                # Lockfile weg, im Branch liegt jetzt yarn.lock oder pnpm-lock.yaml: von Hand prüfen, nicht schließen
+                switched = {r for r in cand - sure - moved if r[0] in cov and gone(repo, r, ctx)
+                            and (repo, r[0]) in ctx.get("foreign", ())}
+                kept = sorted(sure | moved | switched)
             else:  # Repo nicht vollständig gelesen: alte Treffer bleiben stehen
                 kept = sorted({r for r in old if r not in seen})
             rows = sorted(set(current) | set(kept))
             if not rows:
                 if issue:
                     http_send(f"{api}/repos/{repo}/issues/{issue['number']}/comments", token, "POST",
-                              {"body": "Der Lockfile-Scan findet keine Treffer mehr in den Lockfiles dieses "
-                                       "Repositories. Issue wird geschlossen."})
+                              {"body": "Der Lockfile-Scan findet keine Treffer mehr in den Lockfiles dieses Repositories: "
+                                       "Die Versionen stehen nicht mehr darin oder die Quellen melden sie nicht mehr. "
+                                       "Issue wird geschlossen. Ob der Fall erledigt ist, prüft das CoE."})
                     http_send(f"{api}/repos/{repo}/issues/{issue['number']}", token, "PATCH", {"state": "closed"})
                     print(f"ENTWARNUNG  {repo}  Issue #{issue['number']} geschlossen")
                 continue
@@ -535,11 +554,12 @@ def main():
         ap.error("--mark-issues braucht GITHUB_TOKEN mit Schreibrecht auf Issues")
     if args.github_org:
         try:
-            inventory, n_repos, scan_gaps, complete, covered, meta = locks_from_github(
+            inventory, n_repos, scan_gaps, complete, covered, meta, foreign = locks_from_github(
                 args.github_org, api, token, args.limit, args.branch, args.repo)
         except Exception as exc:  # Liste der Repositories nicht lesbar, keine Rechte
             print(f"Repositories nicht lesbar: {exc}", file=sys.stderr)
             sys.exit(3)
+        printed = (len(gaps), len(gaps) + len(scan_gaps))  # diese Lücken stehen gleich als LÜCKE im Log
         gaps += scan_gaps
         scope = "Default-Branch" + ("".join(f", {b}" for b in args.branch) if args.branch else "")
         print(f"{n_repos} Repositories gelesen ({scope}), {len(scan_gaps)} Lücken")
@@ -593,7 +613,7 @@ def main():
             if isinstance(key, tuple):
                 by_branch.setdefault(key[:2], []).append((key[2], pkgs))
         ctx = {"bad": bad, "osv": args.osv and osv_ok, "only_malware": args.only_malware, "scopes": scopes,
-               "inventory": inventory, "by_branch": by_branch}
+               "inventory": inventory, "by_branch": by_branch, "foreign": foreign}
         gaps += mark_repos(api, token, hits, complete, args.label, covered, meta, ctx)
 
     if lines and args.webhook:
@@ -604,6 +624,11 @@ def main():
             urllib.request.urlopen(req, timeout=30)
         except Exception as exc:  # Treffer stehen trotzdem im Log, der Job schlägt ohnehin fehl
             print(f"Webhook nicht zugestellt: {exc}", file=sys.stderr)
+            gaps.append("Webhook nicht zugestellt")
+    late = gaps[:printed[0]] + gaps[printed[1]:] if args.github_org else gaps
+    for gap in late:  # Lücken, die erst nach der ersten Zusammenfassung entstanden sind
+        print(f"LÜCKE  {gap}")
+    print(f"ERGEBNIS  {len(lines)} Treffer, {len(gaps)} Lücken" + (", Lauf wiederholen" if gaps else ""))
     if lines:
         sys.exit(1)
     sys.exit(3 if gaps else (2 if not inventory else 0))

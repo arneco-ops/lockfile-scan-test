@@ -26,8 +26,9 @@
 # Ein Issue schließt der Scan, sobald ein vollständiger Lauf auf denselben Branches die gemeldeten
 # Versionen nicht mehr in den Lockfiles findet oder mit denselben Quellen nicht mehr meldet. Ein
 # Treffer, der nur per Knopf kam, bleibt bis zur Bereinigung offen, auch wenn OSV die Version nie
-# aufnimmt. Der Knopf sucht einmal: Endet der Lauf mit Lücken (Exit 3), ihn wiederholen, sonst
-# bleiben übersprungene Repos ohne Kennzeichnung.
+# aufnimmt. Der Knopf sucht einmal: Stehen im Log LÜCKE-Zeilen (die letzte Zeile ERGEBNIS nennt die
+# Zahl), den Lauf wiederholen, auch wenn er wegen Treffern rot ist, sonst bleiben übersprungene Repos
+# ohne Kennzeichnung. Läufe warten aufeinander, damit sich Nachtlauf und Knopf nicht überschreiben.
 
 name: Nachtscan Schadpakete
 
@@ -43,6 +44,10 @@ on:
 permissions:
   contents: read
   issues: write                   # nur für das Token des Workflows, wenn weder App noch Service Account gesetzt sind
+
+concurrency:                      # ein Lauf nach dem anderen, keiner bricht einen laufenden ab
+  group: nachtscan-schadpakete
+  cancel-in-progress: false
 
 jobs:
   scan:
