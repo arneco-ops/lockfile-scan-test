@@ -558,11 +558,14 @@ def main():
                 args.github_org, api, token, args.limit, args.branch, args.repo)
         except Exception as exc:  # Liste der Repositories nicht lesbar, keine Rechte
             print(f"Repositories nicht lesbar: {exc}", file=sys.stderr)
+            print("LÜCKE  Repositories nicht lesbar")
+            print(f"ERGEBNIS  0 Treffer, {len(gaps) + 1} Lücken, Lauf wiederholen")
             sys.exit(3)
         printed = (len(gaps), len(gaps) + len(scan_gaps))  # diese Lücken stehen gleich als LÜCKE im Log
         gaps += scan_gaps
         scope = "Default-Branch" + ("".join(f", {b}" for b in args.branch) if args.branch else "")
         print(f"{n_repos} Repositories gelesen ({scope}), {len(scan_gaps)} Lücken")
+        print("GELESEN  " + ", ".join(sorted(meta)) if meta else "GELESEN  keine")
         for gap in scan_gaps:
             print(f"LÜCKE  {gap}")
     else:
