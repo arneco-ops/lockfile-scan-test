@@ -70,13 +70,14 @@ jobs:
           ORG: ${{ github.repository_owner }}
         run: |
           set -euo pipefail
-          if [ "$ORG_ZUGRIFF" != "true" ] && [ -z "${REPOS:-}" ]; then
+          read -ra repos <<< "${REPOS:-}"
+          if [ "$ORG_ZUGRIFF" != "true" ] && [ "${#repos[@]}" -eq 0 ]; then
             echo "Für alle Repositories fehlt die GitHub App (SCAN_APP_CLIENT_ID, SCAN_APP_KEY) oder ORG_SCAN_TOKEN."
             echo "Das Token des Workflows sieht nur dieses Repository, ohne beides nur mit SCAN_REPOS."
             exit 3
           fi
           args=(--github-org "$ORG" --api-url "$API_URL" --bad-url "$LISTE_URL" --osv --only-malware --mark-issues)
+          for r in "${repos[@]}"; do args+=(--repo "$r"); done
           read -ra list <<< "${BRANCHES:-}"; for b in "${list[@]}"; do args+=(--branch "$b"); done
-          read -ra list <<< "${REPOS:-}"; for r in "${list[@]}"; do args+=(--repo "$r"); done
           read -ra list <<< "${BAD_INPUT:-}"; for p in "${list[@]}"; do args+=(--bad "$p"); done
           python3 lockfile_scan.py "${args[@]}"

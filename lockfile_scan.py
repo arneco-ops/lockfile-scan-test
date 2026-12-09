@@ -42,6 +42,7 @@ So schlägt ein geplanter Job bei Treffern und bei Lücken fehl.
 """
 import argparse
 import json
+import re
 import os
 import pathlib
 import sys
@@ -218,8 +219,8 @@ MARKER = "<!-- lockfile-scan "
 
 def read_rows(issue):
     """Treffer aus der Markierung eines Scanner-Issues. None ohne gültige Markierung in der ersten Zeile."""
-    body = (issue.get("body") or "").lstrip()
-    if not body.startswith(MARKER):
+    body = issue.get("body") or ""
+    if not body.startswith(MARKER):  # nur exakt am Anfang, nicht eingerückt oder zitiert
         return None
     try:
         state = json.loads(body[len(MARKER):body.index("-->")])
@@ -230,7 +231,7 @@ def read_rows(issue):
         return None
     for r in rows:
         if not (isinstance(r, list) and len(r) == 4 and all(isinstance(x, str) and x for x in r)
-                and "@" in r[2][1:] and (r[3] == "Liste" or r[3].startswith("OSV "))):
+                and "@" in r[2][1:] and (r[3] == "Liste" or re.fullmatch(r"OSV [A-Za-z0-9._-]+", r[3]))):
             return None
     return [tuple(r) for r in rows]
 
@@ -357,7 +358,8 @@ def locks_from_dir(root):
 
 
 def osv_check(pairs):
-    pairs, hits = sorted(pairs), {}
+    """Liefert (Treffer, Grund für Unvollständigkeit oder None)."""
+    pairs, hits, incomplete = sorted(pairs), {}, None
     for i in range(0, len(pairs), 500):
         chunk = pairs[i:i + 500]
         body = {"queries": [{"package": {"name": n, "ecosystem": "npm"}, "version": v} for n, v in chunk]}
@@ -369,12 +371,12 @@ def osv_check(pairs):
         if not isinstance(results, list) or len(results) != len(chunk):
             raise ValueError("OSV-Antwort unvollständig")
         if any(isinstance(r, dict) and r.get("next_page_token") for r in results):
-            raise ValueError("OSV-Antwort hat weitere Seiten")
+            incomplete = "OSV-Antwort hat weitere Seiten"
         for (n, v), res in zip(chunk, results):
             ids = [x["id"] for x in res.get("vulns", [])]
             if ids:
                 hits[(n, v)] = ids
-    return hits
+    return hits, incomplete
 
 
 def parse_list(text):
@@ -499,7 +501,11 @@ def main():
     osv_pairs = {(n, v) for n, v in all_pairs if not (scopes and n.startswith(scopes))}
     osv_ok = True
     try:
-        osv_hits = osv_check(osv_pairs) if args.osv and osv_pairs else {}
+        osv_hits, incomplete = osv_check(osv_pairs) if args.osv and osv_pairs else ({}, None)
+        if incomplete:  # bekannte Funde gelten, aber keine Entwarnung für OSV-Treffer
+            print(f"OSV unvollständig: {incomplete}", file=sys.stderr)
+            gaps.append(incomplete)
+            osv_ok = False
     except Exception as exc:  # OSV nicht erreichbar: Liste gilt weiter, aber keine Entwarnung für OSV-Treffer
         print(f"OSV nicht erreichbar: {exc}", file=sys.stderr)
         gaps.append("OSV nicht erreichbar")
