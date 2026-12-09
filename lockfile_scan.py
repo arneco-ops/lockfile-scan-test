@@ -9,10 +9,12 @@ Quellen der Lockfiles:
 
 Kennzeichnen (--mark-issues): Bei Treffern legt der Scan im betroffenen Repository ein Issue mit
 Label und Paketliste an oder aktualisiert es. Ein eigenes Issue erkennt er an einer unsichtbaren
-Markierung in der ersten Zeile, die jeden gemeldeten Treffer je Quelle enthält. Ein Treffer verschwindet erst aus dem
-Issue, wenn ein Lauf das Repository ohne Lücke gelesen, den Branch geprüft und dieselbe Quelle
-aktiv hatte (Version noch in der Liste oder OSV mit gleichem Filter). Sind alle Treffer so
-bestätigt weg, schließt der Scan das Issue. Wer die Markierung von Hand an den Anfang eines
+Markierung in der ersten Zeile, die jeden gemeldeten Treffer je Quelle enthält. Ein Treffer verschwindet aus dem
+Issue, wenn ein Lauf das Repository ohne Lücke gelesen und den Branch geprüft hat und dann entweder
+die Version nicht mehr in diesem Lockfile steht oder dieselbe Quelle aktiv war (Version noch in der
+Liste oder OSV mit gleichem Filter) und nichts mehr fand. Eine Version, die nur per --bad mitgegeben
+wurde, bleibt so lange stehen, bis sie aus dem Lockfile verschwunden ist. Sind alle Treffer weg,
+schließt der Scan das Issue. Wer die Markierung von Hand an den Anfang eines
 anderen Issues kopiert, macht es zu einem Scanner-Issue. Das Token braucht Schreibrecht auf Issues.
 
 Meldung (--webhook oder ALERT_WEBHOOK): Standard ist eine Adaptive Card für einen
@@ -247,13 +249,20 @@ def detects(row, ctx):
             and (not ctx["only_malware"] or advisory.startswith("MAL-")))
 
 
+def still_in_lock(repo, row, ctx):
+    """Steht die Version noch in genau diesem Lockfile? Nur aussagekräftig, wenn der Branch geprüft wurde."""
+    branch, path, pkg, _ = row
+    name, _, version = pkg.rpartition("@")
+    return (name, version) in ctx["inventory"].get((repo, branch, path), set())
+
+
 def why_open(row, covered, ctx):
     branch, _, pkg, source = row
     if branch not in covered:
         return f"Branch {branch} nicht geprüft"
     if source == "Liste":
-        return f"{pkg} nicht mehr in der Liste"
-    return f"{pkg}: {source} nicht mit demselben Filter geprüft"
+        return f"{pkg} noch im Lockfile, aber nicht in der Liste dieses Laufs"
+    return f"{pkg} noch im Lockfile, {source} nicht mit demselben Filter geprüft"
 
 
 def issue_body(rows, kept):
@@ -266,11 +275,12 @@ def issue_body(rows, kept):
     lines += [f"| {b} | {p} | {pkg} | {'; '.join(src)} |" for (b, p, pkg), src in sorted(groups.items())]
     lines += ["", "Was zu tun ist: betroffene Version anheben, Lockfile neu erzeugen, Build neu starten. "
               "Wurde die Version schon installiert, die Maßnahmen aus der Meldung umsetzen.", "",
-              "Der Scan schließt dieses Issue selbst, sobald ein Lauf mit denselben Branches und Quellen "
-              "keinen dieser Treffer mehr findet."]
+              "Der Scan schließt dieses Issue selbst, sobald die Versionen aus den Lockfiles verschwunden sind "
+              "oder ein Lauf mit denselben Quellen sie nicht mehr findet."]
     if kept:
         lines += ["", "Quellen mit „früherer Lauf“ hat der letzte Scan nicht erneut geprüft, etwa weil der Branch "
-                  "nicht dabei war. Sie bleiben stehen, bis ein Lauf sie wieder prüft."]
+                  "nicht dabei war oder die Version nur von Hand mitgegeben wurde. Sie bleiben stehen, bis die "
+                  "Version aus dem Lockfile verschwunden ist oder ein Lauf sie wieder prüft."]
     return "\n".join(lines)
 
 
@@ -293,7 +303,8 @@ def ensure_label(api, token, repo, label):
 
 def mark_repos(api, token, hits, complete, label, covered, meta, ctx):
     """hits: {repo: [(branch, pfad, paket, quelle)]}. Betrachtet Repos mit Treffern und vollständig gelesene Repos.
-    Ein Treffer aus einem früheren Lauf bleibt im Issue, bis dieser Lauf ihn mit derselben Abdeckung prüfen konnte."""
+    Ein Treffer aus einem früheren Lauf bleibt im Issue, bis dieser Lauf den Branch geprüft hat und die Version
+    aus dem Lockfile verschwunden ist oder dieselbe Quelle sie nicht mehr findet."""
     problems = []
     for repo in sorted(set(hits) | set(complete)):
         current = sorted(set(hits.get(repo, [])))
@@ -310,7 +321,8 @@ def mark_repos(api, token, hits, complete, label, covered, meta, ctx):
             seen = set(current)
             cov = covered.get(repo, set())
             if repo in complete:
-                kept = sorted({r for r in old if r not in seen and not (r[0] in cov and detects(r, ctx))})
+                kept = sorted({r for r in old if r not in seen
+                               and not (r[0] in cov and (not still_in_lock(repo, r, ctx) or detects(r, ctx)))})
             else:  # Repo nicht vollständig gelesen: alte Treffer bleiben stehen
                 kept = sorted({r for r in old if r not in seen})
             rows = sorted(set(current) | set(kept))
@@ -534,7 +546,8 @@ def main():
         print("\n".join(lines) if lines else "keine Treffer")
 
     if args.mark_issues:
-        ctx = {"bad": bad, "osv": args.osv and osv_ok, "only_malware": args.only_malware, "scopes": scopes}
+        ctx = {"bad": bad, "osv": args.osv and osv_ok, "only_malware": args.only_malware, "scopes": scopes,
+               "inventory": inventory}
         gaps += mark_repos(api, token, hits, complete, args.label, covered, meta, ctx)
 
     if lines and args.webhook:

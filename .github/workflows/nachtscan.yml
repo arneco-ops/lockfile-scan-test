@@ -1,7 +1,8 @@
-# Nachtscan: prüft jede Nacht die Lockfiles aller Repositories einer Organisation auf bekannte
-# Schadpakete (zentrale Liste und OSV), meldet Treffer an das CoE und legt im betroffenen
-# Repository ein Issue mit Label an. Liegt im zentralen Repository des CoE zusammen mit
-# lockfile_scan.py.
+# Nachtscan: prüft jede Nacht die Lockfiles aller Repositories einer Organisation gegen die
+# Schadpaket-Einträge von OSV (MAL-…, darin der Feed der OpenSSF), meldet Treffer an das CoE und
+# legt im betroffenen Repository ein Issue mit Label an. Im Ernstfall per Knopf mit den Versionen
+# aus einer Meldung starten, bevor OSV sie kennt. Eine Liste, die jemand pflegen muss, gibt es nicht.
+# Liegt im zentralen Repository des CoE zusammen mit lockfile_scan.py.
 #
 # Getestet am 9.12.2026 mit genau dieser Datei im Test-Repo arneco-ops/lockfile-scan-test,
 # dort mit SCAN_REPOS auf ein Repository begrenzt und dem Token des Workflows. Nicht getestet:
@@ -13,19 +14,18 @@
 #       Issues read and write, Metadata read. Variable SCAN_APP_CLIENT_ID mit der Client ID, Secret
 #       SCAN_APP_KEY mit dem Private Key. Der Workflow holt sich bei jedem Lauf ein kurzlebiges Token
 #     B Service Account mit Fine-grained Token und denselben Rechten, als Secret ORG_SCAN_TOKEN
-#   - Variable LISTE_URL: Adresse der zentralen Liste bad-packages.txt, dieselbe wie in der Job-Zeile
 #   - optional Variable DEPLOY_BRANCHES: Branches, aus denen deployt wird, durch Leerzeichen getrennt.
 #     Der Default-Branch wird immer geprüft
 #   - optional Variable SCAN_REPOS: nur diese Repositories (owner/name, durch Leerzeichen getrennt),
 #     etwa für einen Pilot. Leer heißt alle Repositories der Organisation, das geht nur mit A oder B
 #   - optional Secret ALERT_WEBHOOK: Workflows-Webhook eines Teams-Kanals für die Meldung
 #     (Teams, Workflows, Vorlage "Post to a channel when a webhook request is received")
-#   - Runner mit Zugriff auf die GitHub-API, die Ablage der Liste und api.osv.dev
+#   - Runner mit Zugriff auf die GitHub-API und api.osv.dev
 #
 # Exit 1 bei Treffern, 2 wenn nichts geprüft wurde, 3 bei Lücken. Der Lauf wird dann rot.
-# Ein Issue schließt der Scan erst, wenn ein Lauf mit denselben Branches und Quellen keinen der
-# gemeldeten Treffer mehr findet. Versionen, die per Knopf mitgegeben werden, gehören danach in die
-# Liste, sonst bleibt ihr Issue offen.
+# Ein Issue schließt der Scan, sobald die gemeldeten Versionen aus den Lockfiles verschwunden sind
+# oder ein Lauf mit denselben Branches und Quellen sie nicht mehr findet. Ein Treffer, der nur per
+# Knopf kam, bleibt bis zur Bereinigung offen, auch wenn OSV die Version nie aufnimmt.
 
 name: Nachtscan Schadpakete
 
@@ -62,7 +62,6 @@ jobs:
           GITHUB_TOKEN: ${{ steps.app.outputs.token || secrets.ORG_SCAN_TOKEN || github.token }}
           ORG_ZUGRIFF: ${{ steps.app.outputs.token != '' || secrets.ORG_SCAN_TOKEN != '' }}
           ALERT_WEBHOOK: ${{ secrets.ALERT_WEBHOOK }}
-          LISTE_URL: ${{ vars.LISTE_URL }}
           BRANCHES: ${{ vars.DEPLOY_BRANCHES }}
           REPOS: ${{ vars.SCAN_REPOS }}
           BAD_INPUT: ${{ github.event.inputs.bad }}
@@ -76,7 +75,7 @@ jobs:
             echo "Das Token des Workflows sieht nur dieses Repository, ohne beides nur mit SCAN_REPOS."
             exit 3
           fi
-          args=(--github-org "$ORG" --api-url "$API_URL" --bad-url "$LISTE_URL" --osv --only-malware --mark-issues)
+          args=(--github-org "$ORG" --api-url "$API_URL" --osv --only-malware --mark-issues)
           for r in "${repos[@]}"; do args+=(--repo "$r"); done
           read -ra list <<< "${BRANCHES:-}"; for b in "${list[@]}"; do args+=(--branch "$b"); done
           read -ra list <<< "${BAD_INPUT:-}"; for p in "${list[@]}"; do args+=(--bad "$p"); done
