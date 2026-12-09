@@ -4,18 +4,22 @@
 # lockfile_scan.py.
 #
 # Getestet am 9.12.2026 mit genau dieser Datei im Test-Repo arneco-ops/lockfile-scan-test,
-# dort mit SCAN_REPOS auf ein Repository begrenzt und dem Token des Workflows. Für alle
-# Repositories einer Organisation mit ORG_SCAN_TOKEN noch nicht getestet.
+# dort mit SCAN_REPOS auf ein Repository begrenzt und dem Token des Workflows. Nicht getestet:
+# Variante A und B unten, also alle Repositories einer Organisation, und die Meldung nach Teams.
 #
 # Einstellungen im zentralen Repository (Settings, Secrets and variables, Actions):
-#   - Secret ORG_SCAN_TOKEN: Token einer GitHub App oder eines Service Accounts mit Lesezugriff auf
-#     die Inhalte aller Repositories und Schreibzugriff auf Issues
+#   - Zugriff auf alle Repositories, eine der beiden Varianten:
+#     A (empfohlen) GitHub App, in der Organisation installiert, Repository-Rechte Contents read,
+#       Issues read and write, Metadata read. Variable SCAN_APP_CLIENT_ID mit der Client ID, Secret
+#       SCAN_APP_KEY mit dem Private Key. Der Workflow holt sich bei jedem Lauf ein kurzlebiges Token
+#     B Service Account mit Fine-grained Token und denselben Rechten, als Secret ORG_SCAN_TOKEN
 #   - Variable LISTE_URL: Adresse der zentralen Liste bad-packages.txt, dieselbe wie in der Job-Zeile
 #   - optional Variable DEPLOY_BRANCHES: Branches, aus denen deployt wird, durch Leerzeichen getrennt.
 #     Der Default-Branch wird immer geprüft
 #   - optional Variable SCAN_REPOS: nur diese Repositories (owner/name, durch Leerzeichen getrennt),
 #     etwa für einen Pilot. Leer heißt alle Repositories der Organisation
 #   - optional Secret ALERT_WEBHOOK: Workflows-Webhook eines Teams-Kanals für die Meldung
+#     (Teams, Workflows, Vorlage "Post to a channel when a webhook request is received")
 #   - Runner mit Zugriff auf die GitHub-API, die Ablage der Liste und api.osv.dev
 #
 # Exit 1 bei Treffern, 2 wenn nichts geprüft wurde, 3 bei Lücken. Der Lauf wird dann rot.
@@ -36,16 +40,26 @@ on:
 
 permissions:
   contents: read
-  issues: write                   # nur nötig, wenn ohne ORG_SCAN_TOKEN das Token des Workflows greift
+  issues: write                   # nur für das Token des Workflows, wenn weder App noch Service Account gesetzt sind
 
 jobs:
   scan:
     runs-on: ubuntu-latest        # auf GitHub Enterprise Server das Label eures Runners
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Token der GitHub App holen
+        id: app
+        if: ${{ vars.SCAN_APP_CLIENT_ID != '' }}
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.SCAN_APP_CLIENT_ID }}
+          private-key: ${{ secrets.SCAN_APP_KEY }}
+          owner: ${{ github.repository_owner }}
+          permission-contents: read
+          permission-issues: write
       - name: Lockfiles prüfen und betroffene Repositories kennzeichnen
         env:
-          GITHUB_TOKEN: ${{ secrets.ORG_SCAN_TOKEN || github.token }}
+          GITHUB_TOKEN: ${{ steps.app.outputs.token || secrets.ORG_SCAN_TOKEN || github.token }}
           ALERT_WEBHOOK: ${{ secrets.ALERT_WEBHOOK }}
           LISTE_URL: ${{ vars.LISTE_URL }}
           BRANCHES: ${{ vars.DEPLOY_BRANCHES }}
