@@ -9,14 +9,21 @@ Quellen der Lockfiles:
 
 Kennzeichnen (--mark-issues): Bei Treffern legt der Scan im betroffenen Repository ein Issue mit
 Label und Paketliste an oder aktualisiert es. Ein eigenes Issue erkennt er an einer unsichtbaren
-Markierung im Text. Er schließt es nur, wenn das Repository ohne Lücke gelesen wurde, keine Treffer
-mehr hat und der Lauf jede im Issue gemeldete Version wieder erkennen würde (gleiche Branches,
-Version noch in der Liste, OSV aktiv). Das Token braucht dafür Schreibrecht auf Issues.
+Markierung im Text, die alle gemeldeten Treffer enthält. Ein Treffer verschwindet erst aus dem
+Issue, wenn ein Lauf das Repository ohne Lücke gelesen, den Branch geprüft und dieselbe Quelle
+aktiv hatte (Version noch in der Liste oder OSV mit gleichem Filter). Sind alle Treffer so
+bestätigt weg, schließt der Scan das Issue. Wer die Markierung von Hand in ein anderes Issue
+kopiert, macht es zu einem Scanner-Issue. Das Token braucht Schreibrecht auf Issues.
+
+Meldung (--webhook oder ALERT_WEBHOOK): Standard ist eine Adaptive Card für einen
+Teams-Workflows-Webhook. Die alten Teams-Connectors hat Microsoft im Mai 2026 abgeschaltet.
+Mit --webhook-format text geht {"text": ...} raus, etwa für Slack oder Google Chat.
 
 Trefferzeilen im Organisationsscan nennen den Ort als repo@branch:pfad.
 
 Prüfungen:
-  - gegen eine Liste bekannter Versionen (--bad name@version, z. B. aus einem SAP-Hinweis)
+  - gegen eine Liste bekannter Versionen (--bad name@version, --bad-file oder --bad-url mit der
+    zentralen Liste; ist --bad-url nicht erreichbar, läuft der Scan weiter und meldet eine Lücke)
   - gegen OSV (--osv): enthält auch die OpenSSF-Liste schadhafter Pakete (MAL-...)
 
 Beispiele:
@@ -25,10 +32,11 @@ Beispiele:
   GITHUB_TOKEN=... python3 lockfile_scan.py --github-org sap-team \\
       --api-url https://github.example.com/api/v3 --osv --webhook "$WEBHOOK_URL"
   GITHUB_TOKEN=... python3 lockfile_scan.py --github-org meine-org --branch release \\
-      --bad-file bad-packages.txt --osv --only-malware --mark-issues
+      --bad-url https://example.com/bad-packages.txt --osv --only-malware --mark-issues
 
 Exit-Codes: 0 keine Treffer, 1 Treffer, 2 nichts geprüft (Pfad fehlt, keine Lockfiles),
-3 unvollständig (Repositories übersprungen, Dateiliste gekürzt oder Limit erreicht).
+3 unvollständig (Repositories übersprungen, Dateiliste gekürzt, Limit erreicht, Liste oder OSV
+nicht erreichbar, Issue nicht geschrieben). Treffer haben Vorrang vor Lücken.
 So schlägt ein geplanter Job bei Treffern und bei Lücken fehl.
 """
 import argparse
@@ -42,7 +50,9 @@ import urllib.request
 
 
 def packages_from_lock(data):
-    if not isinstance(data, dict) or "lockfileVersion" not in data or not ("packages" in data or "dependencies" in data):
+    pk, deps = (data.get("packages"), data.get("dependencies")) if isinstance(data, dict) else (None, None)
+    if not isinstance(data, dict) or "lockfileVersion" not in data or (pk is None and deps is None) \
+            or (pk is not None and not isinstance(pk, dict)) or (deps is not None and not isinstance(deps, dict)):
         raise ValueError("kein package-lock.json-Format")
     found = set()
     for key, meta in (data.get("packages") or {}).items():  # lockfileVersion 2 und 3
@@ -65,7 +75,8 @@ class SameOriginRedirect(urllib.request.HTTPRedirectHandler):
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         new = super().redirect_request(req, fp, code, msg, headers, newurl)
-        if new is not None and urllib.parse.urlsplit(newurl).netloc != urllib.parse.urlsplit(req.full_url).netloc:
+        old, nxt = urllib.parse.urlsplit(req.full_url), urllib.parse.urlsplit(newurl)
+        if new is not None and (nxt.scheme, nxt.netloc) != (old.scheme, old.netloc):
             new.remove_header("Authorization")
         return new
 
@@ -169,10 +180,11 @@ def locks_from_github(org, api, token, limit, extra_branches=(), only=()):
                 gaps.append(f"übersprungen: {name}@{branch}")
                 repo_ok = False
                 continue
-            if tree.get("truncated"):
-                gaps.append(f"Dateiliste gekürzt: {name}@{branch}")
+            if tree.get("truncated") or not isinstance(tree.get("tree"), list):
+                gaps.append(f"Dateiliste gekürzt oder leer: {name}@{branch}")
                 repo_ok = False
-            branch_ok = not tree.get("truncated")
+                continue
+            branch_ok = True
             for item in tree.get("tree", []):
                 path = item["path"]
                 if item.get("type") == "blob" and (path == "package-lock.json" or path.endswith("/package-lock.json")) \
@@ -199,105 +211,129 @@ ISSUE_TITLE = "Schadpaket in package-lock.json"
 MARKER = "<!-- lockfile-scan "
 
 
-def issue_state(rows):
-    """Was ein späterer Lauf abdecken muss, bevor er das Issue schließen darf."""
-    return {"branches": sorted({b for b, _, _, _ in rows}),
-            "liste": sorted({pkg for _, _, pkg, why in rows if "Liste" in why}),
-            "osv": sorted({pkg for _, _, pkg, why in rows if "OSV" in why})}
-
-
-def read_state(issue):
+def read_rows(issue):
+    """Treffer aus der Markierung eines Scanner-Issues. None, wenn keine gültige Markierung da ist."""
     body = issue.get("body") or ""
     start = body.find(MARKER)
     if start < 0:
         return None
     try:
-        return json.loads(body[start + len(MARKER):body.index("-->", start)])
+        state = json.loads(body[start + len(MARKER):body.index("-->", start)])
     except ValueError:
         return None
+    if not isinstance(state, dict):
+        return None
+    rows = state.get("rows")
+    if rows is None and isinstance(state.get("branches"), list):  # Markierung der Vorversion
+        rows = [[b, "", p, "Liste"] for b in state["branches"] for p in state.get("liste") or []] + \
+               [[b, "", p, "OSV MAL-"] for b in state["branches"] for p in state.get("osv") or []]
+    if not isinstance(rows, list) or not rows or not all(
+            isinstance(r, list) and len(r) == 4 and all(isinstance(x, str) for x in r) and "@" in r[2][1:]
+            for r in rows):
+        return None
+    return [tuple(r) for r in rows]
 
 
-def issue_body(rows):
-    lines = [MARKER + json.dumps(issue_state(rows)) + " -->",
+def detects(row, ctx):
+    """Würde dieser Lauf den Treffer wieder finden, wenn er noch da wäre?"""
+    _, _, pkg, why = row
+    name, _, version = pkg.rpartition("@")
+    if "Liste" in why and (name, version) in ctx["bad"]:
+        return True
+    return ("OSV" in why and ctx["osv"] and not (ctx["scopes"] and name.startswith(ctx["scopes"]))
+            and (not ctx["only_malware"] or "MAL-" in why))
+
+
+def why_open(row, covered, ctx):
+    branch, _, pkg, why = row
+    if branch not in covered:
+        return f"Branch {branch} nicht geprüft"
+    if "Liste" in why and (pkg.rpartition("@")[0], pkg.rpartition("@")[2]) not in ctx["bad"] and "OSV" not in why:
+        return f"{pkg} nicht mehr in der Liste"
+    return f"{pkg} nicht mit derselben Quelle geprüft"
+
+
+def issue_body(rows, kept):
+    lines = [MARKER + json.dumps({"rows": [list(r) for r in rows]}) + " -->",
              "Der Lockfile-Scan hat in diesem Repository bekannte Schadpakete gefunden.", "",
              "| Branch | Lockfile | Paket | Quelle |", "|---|---|---|---|"]
-    lines += [f"| {b} | {p} | {pkg} | {why} |" for b, p, pkg, why in sorted(rows)]
+    lines += [f"| {b} | {p or '?'} | {pkg} | {why}{' (früherer Lauf)' if (b, p, pkg, why) in kept else ''} |"
+              for b, p, pkg, why in rows]
     lines += ["", "Was zu tun ist: betroffene Version anheben, Lockfile neu erzeugen, Build neu starten. "
-              "Wurde die Version schon installiert, die Maßnahmen aus der Meldung umsetzen.",
-              "", "Der Scan schließt dieses Issue selbst, sobald keine Treffer mehr da sind."]
+              "Wurde die Version schon installiert, die Maßnahmen aus der Meldung umsetzen.", "",
+              "Der Scan schließt dieses Issue selbst, sobald ein Lauf mit denselben Branches und Quellen "
+              "keinen dieser Treffer mehr findet."]
+    if kept:
+        lines += ["", "Zeilen mit „früherer Lauf“ hat der letzte Scan nicht erneut geprüft, etwa weil der Branch "
+                  "nicht dabei war. Sie bleiben stehen, bis ein Lauf sie wieder prüft."]
     return "\n".join(lines)
 
 
 def scanner_issues(api, token, repo, label):
-    """Offene Issues dieses Scanners (Markierung oder genauer Titel), älteste zuerst, alle Seiten."""
+    """Offene Issues dieses Scanners (gültige Markierung), älteste zuerst, alle Seiten."""
     items = paged(f"{api}/repos/{repo}/issues?state=open&labels={urllib.parse.quote(label)}&sort=created&direction=asc",
                   token)
-    return [i for i in items if "pull_request" not in i and (read_state(i) is not None or i.get("title") == ISSUE_TITLE)]
+    return [i for i in items if "pull_request" not in i and read_rows(i) is not None]
 
 
-def can_close(state, covered, bad, osv_on):
-    """Schließen nur, wenn dieser Lauf alles wieder erkennen würde, was das Issue meldet."""
-    if not state:
-        return "Issue ohne Markierung"
-    missing = [b for b in state.get("branches", []) if b not in covered]
-    if missing:
-        return "Branch nicht geprüft: " + ", ".join(missing)
-    if any(tuple(p.rsplit("@", 1)) not in bad for p in state.get("liste", [])):
-        return "Version nicht mehr in der Liste"
-    if state.get("osv") and not osv_on:
-        return "OSV nicht aktiv"
-    return None
+def ensure_label(api, token, repo, label):
+    try:
+        http_json(f"{api}/repos/{repo}/labels/{urllib.parse.quote(label)}", token)
+    except urllib.error.HTTPError as exc:
+        if exc.code != 404:
+            raise
+        http_send(f"{api}/repos/{repo}/labels", token, "POST",
+                  {"name": label, "color": "b60205", "description": "Bekanntes Schadpaket in einem Lockfile"})
 
 
-def mark_repos(api, token, hits, clean, label, covered, meta, bad, osv_on):
-    """hits: {repo: [(branch, pfad, paket, quelle)]}, clean: Repos ohne Treffer und ohne Lücke."""
+def mark_repos(api, token, hits, complete, label, covered, meta, ctx):
+    """hits: {repo: [(branch, pfad, paket, quelle)]}. Betrachtet Repos mit Treffern und vollständig gelesene Repos.
+    Ein Treffer aus einem früheren Lauf bleibt im Issue, bis dieser Lauf ihn mit derselben Abdeckung prüfen konnte."""
     problems = []
-    for repo, rows in sorted(hits.items()):
+    for repo in sorted(set(hits) | set(complete)):
+        current = sorted(set(hits.get(repo, [])))
         info = meta.get(repo, {})
         if info.get("archived") or info.get("has_issues") is False:
-            print(f"nicht markiert {repo}: archiviert oder Issues abgeschaltet", file=sys.stderr)
-            problems.append(f"nicht markiert: {repo}")
+            if current:
+                print(f"nicht markiert {repo}: archiviert oder Issues abgeschaltet", file=sys.stderr)
+                problems.append(f"nicht markiert: {repo}")
             continue
         try:
-            try:
-                http_json(f"{api}/repos/{repo}/labels/{urllib.parse.quote(label)}", token)
-            except urllib.error.HTTPError as exc:
-                if exc.code != 404:
-                    raise
-                http_send(f"{api}/repos/{repo}/labels", token, "POST",
-                          {"name": label, "color": "b60205", "description": "Bekanntes Schadpaket in einem Lockfile"})
-            body, found = issue_body(rows), scanner_issues(api, token, repo, label)
-            if found:
-                issue = found[0]
-                if (issue.get("body") or "").strip() != body.strip():
-                    http_send(f"{api}/repos/{repo}/issues/{issue['number']}", token, "PATCH", {"body": body})
-                    print(f"MARKIERT  {repo}  Issue #{issue['number']} aktualisiert")
-                else:
-                    print(f"MARKIERT  {repo}  Issue #{issue['number']} unverändert")
-            else:
+            found = scanner_issues(api, token, repo, label)
+            issue = found[0] if found else None
+            old = read_rows(issue) if issue else []
+            seen = {r[:3] for r in current}
+            cov = covered.get(repo, set())
+            if repo in complete:
+                kept = sorted({r for r in old if r[:3] not in seen and not (r[0] in cov and detects(r, ctx))})
+            else:  # Repo nicht vollständig gelesen: alte Treffer bleiben stehen
+                kept = sorted({r for r in old if r[:3] not in seen})
+            rows = current + kept
+            if not rows:
+                if issue:
+                    http_send(f"{api}/repos/{repo}/issues/{issue['number']}/comments", token, "POST",
+                              {"body": "Der Lockfile-Scan findet keine Treffer mehr. Issue wird geschlossen."})
+                    http_send(f"{api}/repos/{repo}/issues/{issue['number']}", token, "PATCH", {"state": "closed"})
+                    print(f"ENTWARNUNG  {repo}  Issue #{issue['number']} geschlossen")
+                continue
+            body = issue_body(rows, set(kept))
+            if issue is None:
+                ensure_label(api, token, repo, label)
                 issue = http_send(f"{api}/repos/{repo}/issues", token, "POST",
                                   {"title": ISSUE_TITLE, "body": body, "labels": [label]})
                 print(f"MARKIERT  {repo}  Issue #{issue['number']} angelegt: {issue.get('html_url', '')}")
+                continue
+            changed = (issue.get("body") or "").strip() != body.strip()
+            if changed:
+                http_send(f"{api}/repos/{repo}/issues/{issue['number']}", token, "PATCH", {"body": body})
+            if current:
+                print(f"MARKIERT  {repo}  Issue #{issue['number']} {'aktualisiert' if changed else 'unverändert'}")
+            else:
+                reasons = sorted({why_open(r, cov, ctx) for r in kept})
+                print(f"OFFEN  {repo}  Issue #{issue['number']} bleibt offen ({'; '.join(reasons)})")
         except Exception as exc:  # keine Rechte, Issues abgeschaltet
             print(f"nicht markiert {repo}: {exc}", file=sys.stderr)
             problems.append(f"nicht markiert: {repo}")
-    for repo in sorted(clean):
-        info = meta.get(repo, {})
-        if info.get("archived") or info.get("has_issues") is False:
-            continue
-        try:
-            for issue in scanner_issues(api, token, repo, label):
-                reason = can_close(read_state(issue), covered.get(repo, set()), bad, osv_on)
-                if reason:
-                    print(f"OFFEN  {repo}  Issue #{issue['number']} bleibt offen ({reason})")
-                    continue
-                http_send(f"{api}/repos/{repo}/issues/{issue['number']}/comments", token, "POST",
-                          {"body": "Der Lockfile-Scan findet keine Treffer mehr. Issue wird geschlossen."})
-                http_send(f"{api}/repos/{repo}/issues/{issue['number']}", token, "PATCH", {"state": "closed"})
-                print(f"ENTWARNUNG  {repo}  Issue #{issue['number']} geschlossen")
-        except Exception as exc:
-            print(f"nicht entwarnt {repo}: {exc}", file=sys.stderr)
-            problems.append(f"nicht entwarnt: {repo}")
     return problems
 
 
@@ -305,11 +341,15 @@ def locks_from_dir(root):
     if not pathlib.Path(root).is_dir():
         print(f"Ordner nicht gefunden: {root}", file=sys.stderr)
         sys.exit(2)
-    inventory = {}
+    inventory, gaps = {}, []
     for lock in pathlib.Path(root).rglob("package-lock.json"):
         if "node_modules" not in lock.parts:
-            inventory[str(lock)] = packages_from_lock(json.loads(lock.read_text()))
-    return inventory
+            try:
+                inventory[str(lock)] = packages_from_lock(json.loads(lock.read_text()))
+            except (OSError, ValueError) as exc:  # kein gültiges JSON oder kein Lockfile
+                print(f"nicht gelesen {lock}: {exc}", file=sys.stderr)
+                gaps.append(f"nicht gelesen: {lock}")
+    return inventory, gaps
 
 
 def osv_check(pairs):
@@ -317,7 +357,8 @@ def osv_check(pairs):
     for i in range(0, len(pairs), 500):
         chunk = pairs[i:i + 500]
         body = {"queries": [{"package": {"name": n, "ecosystem": "npm"}, "version": v} for n, v in chunk]}
-        req = urllib.request.Request("https://api.osv.dev/v1/querybatch", data=json.dumps(body).encode(),
+        req = urllib.request.Request(os.environ.get("OSV_URL", "https://api.osv.dev/v1/querybatch"),
+                                     data=json.dumps(body).encode(),
                                      headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=60) as resp:
             results = json.load(resp).get("results")
@@ -328,6 +369,35 @@ def osv_check(pairs):
             if ids:
                 hits[(n, v)] = ids
     return hits
+
+
+def parse_list(text):
+    """Liefert (Einträge, ungültige Zeilen) aus einer Liste mit einer Zeile je name@version."""
+    entries, invalid = set(), []
+    for line in text.splitlines():
+        item = line.split("#", 1)[0].strip()
+        if not item:
+            continue
+        name, sep, version = item.rpartition("@")
+        if sep and name and version:
+            entries.add((name, version))
+        else:
+            invalid.append(item)
+    return entries, invalid
+
+
+def webhook_payload(text, fmt):
+    """Teams nimmt seit Mai 2026 nur noch Workflows-Webhooks mit Adaptive Card an, Slack und Google Chat reinen Text."""
+    if fmt == "text":
+        return {"text": text}
+    first, *rest = text.split("\n")
+    body = [{"type": "TextBlock", "text": first, "weight": "Bolder", "wrap": True}]
+    body += [{"type": "TextBlock", "text": line, "wrap": True, "fontType": "Monospace", "spacing": "None"}
+             for line in rest]
+    return {"type": "message", "attachments": [{
+        "contentType": "application/vnd.microsoft.card.adaptive", "contentUrl": None,
+        "content": {"$schema": "http://adaptivecards.io/schemas/adaptive-card.json", "type": "AdaptiveCard",
+                    "version": "1.4", "body": body}}]}
 
 
 def main():
@@ -345,65 +415,83 @@ def main():
     ap.add_argument("--api-url", default="https://api.github.com")
     ap.add_argument("--limit", type=int, default=1000, help="höchstens so viele Repositories")
     ap.add_argument("--bad", action="append", default=[], help="name@version, mehrfach möglich")
-    ap.add_argument("--bad-file", help="Textdatei mit einer Zeile je name@version, # für Kommentare, etwa bad-packages.txt")
+    ap.add_argument("--bad-file", help="Textdatei mit einer Zeile je name@version, # für Kommentare")
+    ap.add_argument("--bad-url", help="zentrale Liste im selben Format, etwa die Raw-URL von bad-packages.txt. "
+                                      "Ist sie nicht erreichbar, läuft der Scan weiter und meldet eine Lücke")
     ap.add_argument("--osv", action="store_true")
     ap.add_argument("--only-malware", action="store_true", help="aus OSV nur MAL-Einträge melden")
     ap.add_argument("--exclude-scope", action="append", default=[],
                     help="Scope wie @firma, dessen Pakete nicht an OSV gehen (nur Liste), mehrfach möglich")
     ap.add_argument("--webhook", default=os.environ.get("ALERT_WEBHOOK"),
-                    help="URL für eine kurze JSON-Nachricht bei Treffern, sonst aus ALERT_WEBHOOK")
+                    help="URL für eine kurze Nachricht bei Treffern, sonst aus ALERT_WEBHOOK")
+    ap.add_argument("--webhook-format", choices=["teams", "text"], default="teams",
+                    help="teams: Adaptive Card für einen Teams-Workflows-Webhook, text: {\"text\": …} etwa für Slack")
     args = ap.parse_args()
 
+    gaps, complete, covered, meta = [], set(), {}, {}
     bad = set()
+    for item in args.bad:
+        entries, invalid = parse_list(item)
+        if invalid or not entries:
+            ap.error(f"--bad erwartet name@version, nicht: {item}")
+        bad |= entries
     if args.bad_file:
         try:
-            listed = [l.split("#", 1)[0].strip() for l in pathlib.Path(args.bad_file).read_text().splitlines()]
-        except OSError as exc:
+            entries, invalid = parse_list(pathlib.Path(args.bad_file).read_text())
+        except (OSError, UnicodeDecodeError) as exc:
             ap.error(f"Liste nicht lesbar: {exc}")
-        args.bad += [l for l in listed if l]
-        print(f"Liste geladen: {len([l for l in listed if l])} Einträge")
-    for item in args.bad:
-        name, sep, version = item.rpartition("@")
-        if not sep or not name or not version:
-            ap.error(f"--bad erwartet name@version, nicht: {item}")
-        bad.add((name, version))
-    gaps, complete, covered, meta = [], set(), {}, {}
+        if invalid:
+            ap.error(f"Liste {args.bad_file} enthält ungültige Zeilen: {', '.join(invalid[:3])}")
+        print(f"Liste geladen: {len(entries)} Einträge")
+        if not entries:
+            gaps.append(f"Liste leer: {args.bad_file}")
+        bad |= entries
+    if args.bad_url:
+        try:
+            with OPENER.open(urllib.request.Request(args.bad_url, headers={"User-Agent": "lockfile-scan"}),
+                             timeout=30) as resp:
+                entries, invalid = parse_list(resp.read().decode())
+            if invalid:
+                raise ValueError(f"ungültige Zeilen, etwa {invalid[0][:40]}")
+            print(f"Liste geladen: {len(entries)} Einträge")
+            if not entries:
+                gaps.append("Liste leer")
+            bad |= entries
+        except Exception as exc:  # Liste fehlt: OSV läuft weiter, aber keine Entwarnung für Listentreffer
+            print(f"Liste nicht geladen: {exc}", file=sys.stderr)
+            gaps.append("Liste nicht geladen")
     if (args.mark_issues or args.branch or args.repo) and not args.github_org:
         ap.error("--repo, --branch und --mark-issues gehen nur mit --github-org")
     token, api = os.environ.get("GITHUB_TOKEN"), args.api_url.rstrip("/")
     local = urllib.parse.urlsplit(args.api_url).hostname in ("localhost", "127.0.0.1")
     if not (args.api_url.startswith("https://") or local):
         ap.error("--api-url muss mit https:// beginnen")
+    if args.mark_issues and not token:
+        ap.error("--mark-issues braucht GITHUB_TOKEN mit Schreibrecht auf Issues")
     if args.github_org:
         try:
-            inventory, n_repos, gaps, complete, covered, meta = locks_from_github(
+            inventory, n_repos, scan_gaps, complete, covered, meta = locks_from_github(
                 args.github_org, api, token, args.limit, args.branch, args.repo)
         except Exception as exc:  # Liste der Repositories nicht lesbar, keine Rechte
             print(f"Repositories nicht lesbar: {exc}", file=sys.stderr)
             sys.exit(3)
+        gaps += scan_gaps
         scope = "Default-Branch" + ("".join(f", {b}" for b in args.branch) if args.branch else "")
-        print(f"{n_repos} Repositories gelesen ({scope}), {len(gaps)} Lücken")
-        for gap in gaps:
+        print(f"{n_repos} Repositories gelesen ({scope}), {len(scan_gaps)} Lücken")
+        for gap in scan_gaps:
             print(f"LÜCKE  {gap}")
     else:
-        inventory = locks_from_dir(args.dir)
+        inventory, dir_gaps = locks_from_dir(args.dir)
+        gaps += dir_gaps
     all_pairs = set().union(*inventory.values()) if inventory else set()
     print(f"{len(inventory)} Lockfiles, {len(all_pairs)} verschiedene Paketversionen")
-    if args.mark_issues and not token:
-        ap.error("--mark-issues braucht GITHUB_TOKEN mit Schreibrecht auf Issues")
-    checks_on = bool(bad) or args.osv
-    if not inventory:
-        print("keine package-lock.json gefunden, nichts geprüft")
-        if args.mark_issues and checks_on and not gaps:  # Lockfile entfernt: Entwarnung möglich
-            gaps += mark_repos(api, token, {}, complete, args.label, covered, meta, bad, args.osv)
-        sys.exit(3 if gaps else 2)
 
     scopes = tuple(s.rstrip("/") + "/" for s in args.exclude_scope)
     osv_pairs = {(n, v) for n, v in all_pairs if not (scopes and n.startswith(scopes))}
     osv_ok = True
     try:
         osv_hits = osv_check(osv_pairs) if args.osv and osv_pairs else {}
-    except Exception as exc:  # OSV nicht erreichbar: Liste gilt weiter, aber keine Entwarnung
+    except Exception as exc:  # OSV nicht erreichbar: Liste gilt weiter, aber keine Entwarnung für OSV-Treffer
         print(f"OSV nicht erreichbar: {exc}", file=sys.stderr)
         gaps.append("OSV nicht erreichbar")
         osv_hits, osv_ok = {}, False
@@ -424,21 +512,26 @@ def main():
                 else:
                     where = lock
                 lines.append(f"TREFFER  {where}  {n}@{v}  ({'; '.join(reasons)})")
-    print("\n".join(lines) if lines else "keine Treffer")
+    if not inventory:
+        print("keine package-lock.json gefunden, nichts geprüft")
+    else:
+        print("\n".join(lines) if lines else "keine Treffer")
 
     if args.mark_issues:
-        clean = complete - set(hits) if (checks_on and osv_ok) else set()
-        gaps += mark_repos(api, token, hits, clean, args.label, covered, meta, bad, args.osv)
+        ctx = {"bad": bad, "osv": args.osv and osv_ok, "only_malware": args.only_malware, "scopes": scopes}
+        gaps += mark_repos(api, token, hits, complete, args.label, covered, meta, ctx)
 
     if lines and args.webhook:
-        text = f"{len(lines)} Treffer in package-lock.json:\n" + "\n".join(lines[:50])
-        req = urllib.request.Request(args.webhook, data=json.dumps({"text": text}).encode(),
+        text = f"{len(lines)} Treffer in package-lock.json\n" + "\n".join(lines[:50])
+        req = urllib.request.Request(args.webhook, data=json.dumps(webhook_payload(text, args.webhook_format)).encode(),
                                      headers={"Content-Type": "application/json"})
         try:
             urllib.request.urlopen(req, timeout=30)
         except Exception as exc:  # Treffer stehen trotzdem im Log, der Job schlägt ohnehin fehl
             print(f"Webhook nicht zugestellt: {exc}", file=sys.stderr)
-    sys.exit(1 if lines else (3 if gaps else 0))
+    if lines:
+        sys.exit(1)
+    sys.exit(3 if gaps else (2 if not inventory else 0))
 
 
 if __name__ == "__main__":

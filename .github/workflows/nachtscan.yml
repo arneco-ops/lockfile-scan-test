@@ -1,32 +1,62 @@
-name: Nachtscan
+# Nachtscan: prüft jede Nacht die Lockfiles aller Repositories einer Organisation auf bekannte
+# Schadpakete (zentrale Liste und OSV), meldet Treffer an das CoE und legt im betroffenen
+# Repository ein Issue mit Label an. Liegt im zentralen Repository des CoE zusammen mit
+# lockfile_scan.py.
+#
+# Getestet am 9.12.2026 mit genau dieser Datei im Test-Repo arneco-ops/lockfile-scan-test,
+# dort mit SCAN_REPOS auf ein Repository begrenzt und dem Token des Workflows. Für alle
+# Repositories einer Organisation mit ORG_SCAN_TOKEN noch nicht getestet.
+#
+# Einstellungen im zentralen Repository (Settings, Secrets and variables, Actions):
+#   - Secret ORG_SCAN_TOKEN: Token einer GitHub App oder eines Service Accounts mit Lesezugriff auf
+#     die Inhalte aller Repositories und Schreibzugriff auf Issues
+#   - Variable LISTE_URL: Adresse der zentralen Liste bad-packages.txt, dieselbe wie in der Job-Zeile
+#   - optional Variable DEPLOY_BRANCHES: Branches, aus denen deployt wird, durch Leerzeichen getrennt.
+#     Der Default-Branch wird immer geprüft
+#   - optional Variable SCAN_REPOS: nur diese Repositories (owner/name, durch Leerzeichen getrennt),
+#     etwa für einen Pilot. Leer heißt alle Repositories der Organisation
+#   - optional Secret ALERT_WEBHOOK: Workflows-Webhook eines Teams-Kanals für die Meldung
+#   - Runner mit Zugriff auf die GitHub-API, die Ablage der Liste und api.osv.dev
+#
+# Exit 1 bei Treffern, 2 wenn nichts geprüft wurde, 3 bei Lücken. Der Lauf wird dann rot.
+# Ein Issue schließt der Scan erst, wenn ein Lauf mit denselben Branches und Quellen keinen der
+# gemeldeten Treffer mehr findet. Versionen, die per Knopf mitgegeben werden, gehören danach in die
+# Liste, sonst bleibt ihr Issue offen.
 
-# Prüft jede Nacht den Default-Branch und den Deploy-Branch gegen die zentrale Liste und OSV
-# (nur Schadpakete) und kennzeichnet ein betroffenes Repository mit einem Issue und dem Label
-# "schadpaket". Ohne Treffer schließt der Lauf sein Issue wieder. Hier nur dieses Repository mit dem
-# Token des Workflows. Für alle Repositories einer Organisation: Token einer GitHub App oder eines
-# Service Accounts mit Lesezugriff auf Inhalte und Schreibzugriff auf Issues als ORG_SCAN_TOKEN,
-# dann --repo weglassen.
+name: Nachtscan Schadpakete
 
 on:
   schedule:
-    - cron: "0 5 * * *"
-  workflow_dispatch:
+    - cron: "0 5 * * *"          # täglich 05:00 UTC
+  workflow_dispatch:              # im Ernstfall von Hand starten
+    inputs:
+      bad:
+        description: "Zusätzliche Versionen aus einer Meldung, durch Leerzeichen getrennt, z. B. mbt@1.2.48"
+        required: false
 
 permissions:
   contents: read
-  issues: write
+  issues: write                   # nur nötig, wenn ohne ORG_SCAN_TOKEN das Token des Workflows greift
 
 jobs:
   scan:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-latest        # auf GitHub Enterprise Server das Label eures Runners
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Zentrale Liste holen
-        run: curl -fsSL https://raw.githubusercontent.com/arneco-ops/lockfile-gate/main/bad-packages.txt -o bad-packages.txt
-      - name: Deploy-Branches prüfen und betroffene Repositories kennzeichnen
+      - name: Lockfiles prüfen und betroffene Repositories kennzeichnen
         env:
           GITHUB_TOKEN: ${{ secrets.ORG_SCAN_TOKEN || github.token }}
           ALERT_WEBHOOK: ${{ secrets.ALERT_WEBHOOK }}
-          OWNER: ${{ github.repository_owner }}
-          REPO: ${{ github.repository }}
-        run: python3 lockfile_scan.py --github-org "$OWNER" --repo "$REPO" --branch treffer --bad-file bad-packages.txt --osv --only-malware --mark-issues
+          LISTE_URL: ${{ vars.LISTE_URL }}
+          BRANCHES: ${{ vars.DEPLOY_BRANCHES }}
+          REPOS: ${{ vars.SCAN_REPOS }}
+          BAD_INPUT: ${{ github.event.inputs.bad }}
+          API_URL: ${{ github.api_url }}
+          ORG: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          args=(--github-org "$ORG" --api-url "$API_URL" --bad-url "$LISTE_URL" --osv --only-malware --mark-issues)
+          read -ra list <<< "${BRANCHES:-}"; for b in "${list[@]}"; do args+=(--branch "$b"); done
+          read -ra list <<< "${REPOS:-}"; for r in "${list[@]}"; do args+=(--repo "$r"); done
+          read -ra list <<< "${BAD_INPUT:-}"; for p in "${list[@]}"; do args+=(--bad "$p"); done
+          python3 lockfile_scan.py "${args[@]}"
