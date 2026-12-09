@@ -35,7 +35,7 @@ on:
   workflow_dispatch:              # im Ernstfall von Hand starten
     inputs:
       bad:
-        description: "Zusätzliche Versionen aus einer Meldung, durch Leerzeichen getrennt, z. B. mbt@1.2.48"
+        description: "Versionen aus einer Meldung, durch Leerzeichen oder Komma getrennt, z. B. mbt@1.2.48"
         required: false
 
 permissions:
@@ -69,7 +69,7 @@ jobs:
           ORG: ${{ github.repository_owner }}
         run: |
           set -euo pipefail
-          read -ra repos <<< "${REPOS:-}"
+          read -ra repos <<< "$(printf '%s' "${REPOS:-}" | tr '\n\r,' '   ')"
           if [ "$ORG_ZUGRIFF" != "true" ] && [ "${#repos[@]}" -eq 0 ]; then
             echo "Für alle Repositories fehlt die GitHub App (SCAN_APP_CLIENT_ID, SCAN_APP_KEY) oder ORG_SCAN_TOKEN."
             echo "Das Token des Workflows sieht nur dieses Repository, ohne beides nur mit SCAN_REPOS."
@@ -77,6 +77,6 @@ jobs:
           fi
           args=(--github-org "$ORG" --api-url "$API_URL" --osv --only-malware --mark-issues)
           for r in "${repos[@]}"; do args+=(--repo "$r"); done
-          read -ra list <<< "${BRANCHES:-}"; for b in "${list[@]}"; do args+=(--branch "$b"); done
-          read -ra list <<< "${BAD_INPUT:-}"; for p in "${list[@]}"; do args+=(--bad "$p"); done
+          read -ra list <<< "$(printf '%s' "${BRANCHES:-}" | tr '\n\r,' '   ')"; for b in "${list[@]}"; do args+=(--branch "$b"); done
+          read -ra list <<< "$(printf '%s' "${BAD_INPUT:-}" | tr '\n\r,' '   ')"; for p in "${list[@]}"; do args+=(--bad "$p"); done
           python3 lockfile_scan.py "${args[@]}"

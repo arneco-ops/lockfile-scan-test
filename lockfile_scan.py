@@ -11,7 +11,8 @@ Kennzeichnen (--mark-issues): Bei Treffern legt der Scan im betroffenen Reposito
 Label und Paketliste an oder aktualisiert es. Ein eigenes Issue erkennt er an einer unsichtbaren
 Markierung in der ersten Zeile, die jeden gemeldeten Treffer je Quelle enthält. Ein Treffer verschwindet aus dem
 Issue, wenn ein Lauf das Repository ohne Lücke gelesen und den Branch geprüft hat und dann entweder
-die Version nicht mehr in diesem Lockfile steht oder dieselbe Quelle aktiv war (Version noch in der
+die Version weder in diesem Lockfile noch, etwa nach einem Umzug, in einem anderen Lockfile des Branches
+ohne eigene Trefferzeile steht, oder dieselbe Quelle aktiv war (Version noch in der
 Liste oder OSV mit gleichem Filter) und nichts mehr fand. Eine Version, die nur per --bad mitgegeben
 wurde, bleibt so lange stehen, bis sie aus dem Lockfile verschwunden ist. Sind alle Treffer weg,
 schließt der Scan das Issue. Wer die Markierung von Hand an den Anfang eines
@@ -22,7 +23,8 @@ Teams-Workflows-Webhook. Die alten Teams-Connectors hat Microsoft im Mai 2026 ab
 die Webhook-URL muss also aus einem Workflow im Kanal stammen. Mit --webhook-format text geht
 {"text": ...} raus, etwa für Slack, Google Chat oder die Teams-Vorlage "Send webhook alerts to a channel".
 
-Trefferzeilen im Organisationsscan nennen den Ort als repo@branch:pfad.
+Trefferzeilen im Organisationsscan nennen den Ort als repo@branch:pfad. Geprüft werden nur package-lock.json;
+wer auf yarn oder pnpm wechselt, fällt aus der Prüfung, ein offenes Issue schließt dann mit dem Wegfall des Lockfiles.
 
 Prüfungen:
   - gegen eine Liste bekannter Versionen (--bad name@version, --bad-file oder --bad-url mit der
@@ -64,10 +66,13 @@ def packages_from_lock(data):
         if key and "version" in meta:
             found.add((meta.get("name") or key.split("node_modules/")[-1], meta["version"]))
 
-    def walk(deps):  # lockfileVersion 1
+    def walk(deps):  # lockfileVersion 1, Aliase stehen dort als "npm:paket@version"
         for name, meta in (deps or {}).items():
-            if "version" in meta:
-                found.add((name, meta["version"]))
+            version = meta.get("version")
+            if isinstance(version, str) and version.startswith("npm:") and "@" in version[5:]:
+                name, _, version = version[4:].rpartition("@")
+            if version:
+                found.add((name, version))
             walk(meta.get("dependencies"))
 
     if "packages" not in data:
@@ -249,11 +254,15 @@ def detects(row, ctx):
             and (not ctx["only_malware"] or advisory.startswith("MAL-")))
 
 
-def still_in_lock(repo, row, ctx):
-    """Steht die Version noch in genau diesem Lockfile? Nur aussagekräftig, wenn der Branch geprüft wurde."""
+def still_in_lock(repo, row, ctx, tracked=frozenset()):
+    """Steht die Version noch in diesem Lockfile oder, etwa nach einem Umzug, in einem anderen Lockfile desselben
+    Branches, für das es keine eigene Trefferzeile gibt? Nur aussagekräftig, wenn der Branch geprüft wurde."""
     branch, path, pkg, _ = row
     name, _, version = pkg.rpartition("@")
-    return (name, version) in ctx["inventory"].get((repo, branch, path), set())
+    if (name, version) in ctx["inventory"].get((repo, branch, path), set()):
+        return True
+    return any((name, version) in pkgs and (b, p, pkg) not in tracked
+               for (r, b, p), pkgs in ctx["inventory"].items() if r == repo and b == branch and p != path)
 
 
 def why_open(row, covered, ctx):
@@ -261,7 +270,9 @@ def why_open(row, covered, ctx):
     if branch not in covered:
         return f"Branch {branch} nicht geprüft"
     if source == "Liste":
-        return f"{pkg} noch im Lockfile, aber nicht in der Liste dieses Laufs"
+        return f"{pkg} noch im Lockfile, in diesem Lauf nicht per --bad oder Liste geprüft"
+    if not ctx["osv"]:
+        return f"{pkg} noch im Lockfile, OSV in diesem Lauf nicht verfügbar"
     return f"{pkg} noch im Lockfile, {source} nicht mit demselben Filter geprüft"
 
 
@@ -275,8 +286,8 @@ def issue_body(rows, kept):
     lines += [f"| {b} | {p} | {pkg} | {'; '.join(src)} |" for (b, p, pkg), src in sorted(groups.items())]
     lines += ["", "Was zu tun ist: betroffene Version anheben, Lockfile neu erzeugen, Build neu starten. "
               "Wurde die Version schon installiert, die Maßnahmen aus der Meldung umsetzen.", "",
-              "Der Scan schließt dieses Issue selbst, sobald die Versionen aus den Lockfiles verschwunden sind "
-              "oder ein Lauf mit denselben Quellen sie nicht mehr findet."]
+              "Der Scan schließt dieses Issue selbst, sobald ein vollständiger Lauf auf denselben Branches die "
+              "Versionen nicht mehr in den Lockfiles findet oder mit denselben Quellen nicht mehr meldet."]
     if kept:
         lines += ["", "Quellen mit „früherer Lauf“ hat der letzte Scan nicht erneut geprüft, etwa weil der Branch "
                   "nicht dabei war oder die Version nur von Hand mitgegeben wurde. Sie bleiben stehen, bis die "
@@ -303,8 +314,9 @@ def ensure_label(api, token, repo, label):
 
 def mark_repos(api, token, hits, complete, label, covered, meta, ctx):
     """hits: {repo: [(branch, pfad, paket, quelle)]}. Betrachtet Repos mit Treffern und vollständig gelesene Repos.
-    Ein Treffer aus einem früheren Lauf bleibt im Issue, bis dieser Lauf den Branch geprüft hat und die Version
-    aus dem Lockfile verschwunden ist oder dieselbe Quelle sie nicht mehr findet."""
+    Ein Treffer aus einem früheren Lauf bleibt im Issue, bis dieser Lauf das Repo vollständig gelesen und den Branch
+    geprüft hat und die Version aus den Lockfiles des Branches verschwunden ist oder dieselbe Quelle sie nicht mehr
+    findet."""
     problems = []
     for repo in sorted(set(hits) | set(complete)):
         current = sorted(set(hits.get(repo, [])))
@@ -321,8 +333,9 @@ def mark_repos(api, token, hits, complete, label, covered, meta, ctx):
             seen = set(current)
             cov = covered.get(repo, set())
             if repo in complete:
-                kept = sorted({r for r in old if r not in seen
-                               and not (r[0] in cov and (not still_in_lock(repo, r, ctx) or detects(r, ctx)))})
+                tracked = frozenset(r[:3] for r in old) | frozenset(r[:3] for r in current)
+                kept = sorted({r for r in old if r not in seen and not (
+                    r[0] in cov and (not still_in_lock(repo, r, ctx, tracked) or detects(r, ctx)))})
             else:  # Repo nicht vollständig gelesen: alte Treffer bleiben stehen
                 kept = sorted({r for r in old if r not in seen})
             rows = sorted(set(current) | set(kept))
@@ -480,7 +493,7 @@ def main():
             if not entries:
                 gaps.append("Liste leer")
             bad |= entries
-        except Exception as exc:  # Liste fehlt: OSV läuft weiter, aber keine Entwarnung für Listentreffer
+        except Exception as exc:  # Liste fehlt: OSV läuft weiter, Listentreffer schließen nur, wenn die Version weg ist
             print(f"Liste nicht geladen: {exc}", file=sys.stderr)
             gaps.append("Liste nicht geladen")
     if (args.mark_issues or args.branch or args.repo) and not args.github_org:
@@ -514,11 +527,11 @@ def main():
     osv_ok = True
     try:
         osv_hits, incomplete = osv_check(osv_pairs) if args.osv and osv_pairs else ({}, None)
-        if incomplete:  # bekannte Funde gelten, aber keine Entwarnung für OSV-Treffer
+        if incomplete:  # bekannte Funde gelten, OSV-Treffer schließen nur, wenn die Version weg ist
             print(f"OSV unvollständig: {incomplete}", file=sys.stderr)
             gaps.append(incomplete)
             osv_ok = False
-    except Exception as exc:  # OSV nicht erreichbar: Liste gilt weiter, aber keine Entwarnung für OSV-Treffer
+    except Exception as exc:  # OSV nicht erreichbar: Liste gilt weiter, OSV-Treffer schließen nur, wenn die Version weg ist
         print(f"OSV nicht erreichbar: {exc}", file=sys.stderr)
         gaps.append("OSV nicht erreichbar")
         osv_hits, osv_ok = {}, False
