@@ -9,15 +9,16 @@ Quellen der Lockfiles:
 
 Kennzeichnen (--mark-issues): Bei Treffern legt der Scan im betroffenen Repository ein Issue mit
 Label und Paketliste an oder aktualisiert es. Ein eigenes Issue erkennt er an einer unsichtbaren
-Markierung im Text, die alle gemeldeten Treffer enthält. Ein Treffer verschwindet erst aus dem
+Markierung in der ersten Zeile, die jeden gemeldeten Treffer je Quelle enthält. Ein Treffer verschwindet erst aus dem
 Issue, wenn ein Lauf das Repository ohne Lücke gelesen, den Branch geprüft und dieselbe Quelle
 aktiv hatte (Version noch in der Liste oder OSV mit gleichem Filter). Sind alle Treffer so
-bestätigt weg, schließt der Scan das Issue. Wer die Markierung von Hand in ein anderes Issue
-kopiert, macht es zu einem Scanner-Issue. Das Token braucht Schreibrecht auf Issues.
+bestätigt weg, schließt der Scan das Issue. Wer die Markierung von Hand an den Anfang eines
+anderen Issues kopiert, macht es zu einem Scanner-Issue. Das Token braucht Schreibrecht auf Issues.
 
 Meldung (--webhook oder ALERT_WEBHOOK): Standard ist eine Adaptive Card für einen
-Teams-Workflows-Webhook. Die alten Teams-Connectors hat Microsoft im Mai 2026 abgeschaltet.
-Mit --webhook-format text geht {"text": ...} raus, etwa für Slack oder Google Chat.
+Teams-Workflows-Webhook. Die alten Teams-Connectors hat Microsoft im Mai 2026 abgeschaltet,
+die Webhook-URL muss also aus einem Workflow im Kanal stammen. Mit --webhook-format text geht
+{"text": ...} raus, etwa für Slack, Google Chat oder die Teams-Vorlage "Send webhook alerts to a channel".
 
 Trefferzeilen im Organisationsscan nennen den Ort als repo@branch:pfad.
 
@@ -52,7 +53,8 @@ import urllib.request
 def packages_from_lock(data):
     pk, deps = (data.get("packages"), data.get("dependencies")) if isinstance(data, dict) else (None, None)
     if not isinstance(data, dict) or "lockfileVersion" not in data or (pk is None and deps is None) \
-            or (pk is not None and not isinstance(pk, dict)) or (deps is not None and not isinstance(deps, dict)):
+            or ("packages" in data and not isinstance(pk, dict)) \
+            or ("dependencies" in data and not isinstance(deps, dict)):
         raise ValueError("kein package-lock.json-Format")
     found = set()
     for key, meta in (data.get("packages") or {}).items():  # lockfileVersion 2 und 3
@@ -180,11 +182,14 @@ def locks_from_github(org, api, token, limit, extra_branches=(), only=()):
                 gaps.append(f"übersprungen: {name}@{branch}")
                 repo_ok = False
                 continue
-            if tree.get("truncated") or not isinstance(tree.get("tree"), list):
-                gaps.append(f"Dateiliste gekürzt oder leer: {name}@{branch}")
+            if not isinstance(tree.get("tree"), list):
+                gaps.append(f"Dateiliste fehlt: {name}@{branch}")
                 repo_ok = False
                 continue
-            branch_ok = True
+            branch_ok = not tree.get("truncated")
+            if not branch_ok:  # sichtbare Lockfiles trotzdem prüfen, das Repo bleibt unvollständig
+                gaps.append(f"Dateiliste gekürzt: {name}@{branch}")
+                repo_ok = False
             for item in tree.get("tree", []):
                 path = item["path"]
                 if item.get("type") == "blob" and (path == "package-lock.json" or path.endswith("/package-lock.json")) \
@@ -212,59 +217,58 @@ MARKER = "<!-- lockfile-scan "
 
 
 def read_rows(issue):
-    """Treffer aus der Markierung eines Scanner-Issues. None, wenn keine gültige Markierung da ist."""
-    body = issue.get("body") or ""
-    start = body.find(MARKER)
-    if start < 0:
+    """Treffer aus der Markierung eines Scanner-Issues. None ohne gültige Markierung in der ersten Zeile."""
+    body = (issue.get("body") or "").lstrip()
+    if not body.startswith(MARKER):
         return None
     try:
-        state = json.loads(body[start + len(MARKER):body.index("-->", start)])
+        state = json.loads(body[len(MARKER):body.index("-->")])
     except ValueError:
         return None
-    if not isinstance(state, dict):
+    rows = state.get("rows") if isinstance(state, dict) else None
+    if not isinstance(rows, list) or not rows:
         return None
-    rows = state.get("rows")
-    if rows is None and isinstance(state.get("branches"), list):  # Markierung der Vorversion
-        rows = [[b, "", p, "Liste"] for b in state["branches"] for p in state.get("liste") or []] + \
-               [[b, "", p, "OSV MAL-"] for b in state["branches"] for p in state.get("osv") or []]
-    if not isinstance(rows, list) or not rows or not all(
-            isinstance(r, list) and len(r) == 4 and all(isinstance(x, str) for x in r) and "@" in r[2][1:]
-            for r in rows):
-        return None
+    for r in rows:
+        if not (isinstance(r, list) and len(r) == 4 and all(isinstance(x, str) and x for x in r)
+                and "@" in r[2][1:] and (r[3] == "Liste" or r[3].startswith("OSV "))):
+            return None
     return [tuple(r) for r in rows]
 
 
 def detects(row, ctx):
-    """Würde dieser Lauf den Treffer wieder finden, wenn er noch da wäre?"""
-    _, _, pkg, why = row
+    """Würde dieser Lauf genau diese Quelle des Treffers wieder finden, wenn er noch da wäre?"""
+    _, _, pkg, source = row
     name, _, version = pkg.rpartition("@")
-    if "Liste" in why and (name, version) in ctx["bad"]:
-        return True
-    return ("OSV" in why and ctx["osv"] and not (ctx["scopes"] and name.startswith(ctx["scopes"]))
-            and (not ctx["only_malware"] or "MAL-" in why))
+    if source == "Liste":
+        return (name, version) in ctx["bad"]
+    advisory = source[4:]
+    return (ctx["osv"] and not (ctx["scopes"] and name.startswith(ctx["scopes"]))
+            and (not ctx["only_malware"] or advisory.startswith("MAL-")))
 
 
 def why_open(row, covered, ctx):
-    branch, _, pkg, why = row
+    branch, _, pkg, source = row
     if branch not in covered:
         return f"Branch {branch} nicht geprüft"
-    if "Liste" in why and (pkg.rpartition("@")[0], pkg.rpartition("@")[2]) not in ctx["bad"] and "OSV" not in why:
+    if source == "Liste":
         return f"{pkg} nicht mehr in der Liste"
-    return f"{pkg} nicht mit derselben Quelle geprüft"
+    return f"{pkg}: {source} nicht mit demselben Filter geprüft"
 
 
 def issue_body(rows, kept):
     lines = [MARKER + json.dumps({"rows": [list(r) for r in rows]}) + " -->",
              "Der Lockfile-Scan hat in diesem Repository bekannte Schadpakete gefunden.", "",
              "| Branch | Lockfile | Paket | Quelle |", "|---|---|---|---|"]
-    lines += [f"| {b} | {p or '?'} | {pkg} | {why}{' (früherer Lauf)' if (b, p, pkg, why) in kept else ''} |"
-              for b, p, pkg, why in rows]
+    groups = {}
+    for r in rows:
+        groups.setdefault(r[:3], []).append(r[3] + (" (früherer Lauf)" if r in kept else ""))
+    lines += [f"| {b} | {p} | {pkg} | {'; '.join(src)} |" for (b, p, pkg), src in sorted(groups.items())]
     lines += ["", "Was zu tun ist: betroffene Version anheben, Lockfile neu erzeugen, Build neu starten. "
               "Wurde die Version schon installiert, die Maßnahmen aus der Meldung umsetzen.", "",
               "Der Scan schließt dieses Issue selbst, sobald ein Lauf mit denselben Branches und Quellen "
               "keinen dieser Treffer mehr findet."]
     if kept:
-        lines += ["", "Zeilen mit „früherer Lauf“ hat der letzte Scan nicht erneut geprüft, etwa weil der Branch "
+        lines += ["", "Quellen mit „früherer Lauf“ hat der letzte Scan nicht erneut geprüft, etwa weil der Branch "
                   "nicht dabei war. Sie bleiben stehen, bis ein Lauf sie wieder prüft."]
     return "\n".join(lines)
 
@@ -302,13 +306,13 @@ def mark_repos(api, token, hits, complete, label, covered, meta, ctx):
             found = scanner_issues(api, token, repo, label)
             issue = found[0] if found else None
             old = read_rows(issue) if issue else []
-            seen = {r[:3] for r in current}
+            seen = set(current)
             cov = covered.get(repo, set())
             if repo in complete:
-                kept = sorted({r for r in old if r[:3] not in seen and not (r[0] in cov and detects(r, ctx))})
+                kept = sorted({r for r in old if r not in seen and not (r[0] in cov and detects(r, ctx))})
             else:  # Repo nicht vollständig gelesen: alte Treffer bleiben stehen
-                kept = sorted({r for r in old if r[:3] not in seen})
-            rows = current + kept
+                kept = sorted({r for r in old if r not in seen})
+            rows = sorted(set(current) | set(kept))
             if not rows:
                 if issue:
                     http_send(f"{api}/repos/{repo}/issues/{issue['number']}/comments", token, "POST",
@@ -364,6 +368,8 @@ def osv_check(pairs):
             results = json.load(resp).get("results")
         if not isinstance(results, list) or len(results) != len(chunk):
             raise ValueError("OSV-Antwort unvollständig")
+        if any(isinstance(r, dict) and r.get("next_page_token") for r in results):
+            raise ValueError("OSV-Antwort hat weitere Seiten")
         for (n, v), res in zip(chunk, results):
             ids = [x["id"] for x in res.get("vulns", [])]
             if ids:
@@ -387,7 +393,7 @@ def parse_list(text):
 
 
 def webhook_payload(text, fmt):
-    """Teams nimmt seit Mai 2026 nur noch Workflows-Webhooks mit Adaptive Card an, Slack und Google Chat reinen Text."""
+    """Teams-Meldungen laufen seit Mai 2026 über Workflows-Webhooks, Microsoft nennt dafür Adaptive Cards und Text."""
     if fmt == "text":
         return {"text": text}
     first, *rest = text.split("\n")
@@ -446,7 +452,10 @@ def main():
         if not entries:
             gaps.append(f"Liste leer: {args.bad_file}")
         bad |= entries
-    if args.bad_url:
+    if args.bad_url is not None and not args.bad_url.strip():
+        print("Liste nicht geladen: keine URL angegeben", file=sys.stderr)
+        gaps.append("Liste nicht geladen")
+    elif args.bad_url:
         try:
             with OPENER.open(urllib.request.Request(args.bad_url, headers={"User-Agent": "lockfile-scan"}),
                              timeout=30) as resp:
@@ -508,7 +517,8 @@ def main():
                 if isinstance(lock, tuple):
                     repo, branch, path = lock
                     where = f"{repo}@{branch}:{path}"
-                    hits.setdefault(repo, []).append((branch, path, f"{n}@{v}", "; ".join(reasons)))
+                    sources = (["Liste"] if (n, v) in bad else []) + [f"OSV {i}" for i in osv_hits.get((n, v), [])]
+                    hits.setdefault(repo, []).extend((branch, path, f"{n}@{v}", src) for src in sources)
                 else:
                     where = lock
                 lines.append(f"TREFFER  {where}  {n}@{v}  ({'; '.join(reasons)})")

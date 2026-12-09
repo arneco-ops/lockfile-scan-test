@@ -17,7 +17,7 @@
 #   - optional Variable DEPLOY_BRANCHES: Branches, aus denen deployt wird, durch Leerzeichen getrennt.
 #     Der Default-Branch wird immer geprüft
 #   - optional Variable SCAN_REPOS: nur diese Repositories (owner/name, durch Leerzeichen getrennt),
-#     etwa für einen Pilot. Leer heißt alle Repositories der Organisation
+#     etwa für einen Pilot. Leer heißt alle Repositories der Organisation, das geht nur mit A oder B
 #   - optional Secret ALERT_WEBHOOK: Workflows-Webhook eines Teams-Kanals für die Meldung
 #     (Teams, Workflows, Vorlage "Post to a channel when a webhook request is received")
 #   - Runner mit Zugriff auf die GitHub-API, die Ablage der Liste und api.osv.dev
@@ -60,6 +60,7 @@ jobs:
       - name: Lockfiles prüfen und betroffene Repositories kennzeichnen
         env:
           GITHUB_TOKEN: ${{ steps.app.outputs.token || secrets.ORG_SCAN_TOKEN || github.token }}
+          ORG_ZUGRIFF: ${{ steps.app.outputs.token != '' || secrets.ORG_SCAN_TOKEN != '' }}
           ALERT_WEBHOOK: ${{ secrets.ALERT_WEBHOOK }}
           LISTE_URL: ${{ vars.LISTE_URL }}
           BRANCHES: ${{ vars.DEPLOY_BRANCHES }}
@@ -69,6 +70,11 @@ jobs:
           ORG: ${{ github.repository_owner }}
         run: |
           set -euo pipefail
+          if [ "$ORG_ZUGRIFF" != "true" ] && [ -z "${REPOS:-}" ]; then
+            echo "Für alle Repositories fehlt die GitHub App (SCAN_APP_CLIENT_ID, SCAN_APP_KEY) oder ORG_SCAN_TOKEN."
+            echo "Das Token des Workflows sieht nur dieses Repository, ohne beides nur mit SCAN_REPOS."
+            exit 3
+          fi
           args=(--github-org "$ORG" --api-url "$API_URL" --bad-url "$LISTE_URL" --osv --only-malware --mark-issues)
           read -ra list <<< "${BRANCHES:-}"; for b in "${list[@]}"; do args+=(--branch "$b"); done
           read -ra list <<< "${REPOS:-}"; for r in "${list[@]}"; do args+=(--repo "$r"); done
